@@ -21,16 +21,23 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # Every file with a shell shebang: the installer and the state tables.
+      # Every tracked file whose first line is a shell shebang: the installer
+      # and the state tables. Only the first line counts, because the guide
+      # prints a script, shebang and all, inside a code block.
       - name: Run ShellCheck on all shell scripts
         run: |
-          scripts=$(git ls-files -z | xargs -0 grep -l -E '^#!/(usr/bin/env (ba)?sh|bin/(ba)?sh)' 2>/dev/null || true)
+          shell_scripts=()
+          while IFS= read -r -d '' tracked_file; do
+            if head -n 1 -- "$tracked_file" | grep -q -E '^#!/(usr/bin/env (ba)?sh|bin/(ba)?sh)'; then
+              shell_scripts+=("$tracked_file")
+            fi
+          done < <(git ls-files -z)
 
           # This repository always has shell scripts, so finding none means the
           # search broke, and a lint over nothing must not read as a pass.
-          if [ -n "$scripts" ]; then
-            echo "Checking scripts: $scripts"
-            echo "$scripts" | xargs shellcheck -x
+          if [ "${#shell_scripts[@]}" -gt 0 ]; then
+            printf 'Checking: %s\n' "${shell_scripts[@]}"
+            shellcheck -x "${shell_scripts[@]}"
           else
             echo "::error title=ShellCheck::no shell scripts found to check"
             exit 1
