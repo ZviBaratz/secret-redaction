@@ -1,0 +1,408 @@
+# Guide
+
+How the two tools read text, what each rule does and leaves alone, how the scrub rewrites a
+file, what each tool is known to miss, and how to run and check all of it. The
+[README](../README.md) is the short version.
+
+## The rule table
+
+Both tools read `src/secret_redaction/rules.py`, so the filter and the scrub carry
+the same 16 rule labels: 15 shapes and `by-name`. `redact-secrets --rules` and
+`scrub-transcript-secrets --rules` print them, and a row in each state table holds the two
+lists equal.
+
+The labels are shared; the reach is not. Each tool adds what its place needs, and the two lists
+of known misses below are different lists.
+
+A replacement is `<REDACTED:label>`. It holds no quote and no backslash, so a JSON string that
+held a credential is still a JSON string. A second pass over redacted text changes nothing.
+
+### Shapes
+
+| Label | Matches | Kept |
+|---|---|---|
+| `github-token` | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and 30 or more letters and digits | |
+| `github-pat` | `github_pat_` and 20 or more | |
+| `anthropic-key` | `sk-ant-` and 20 or more | |
+| `slack-token` | `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xoxe-` and 10 or more | |
+| `aws-access-key-id` | `AKIA` and 16 capitals or digits | |
+| `aws-temp-key-id` | `ASIA` and 16 capitals or digits | |
+| `aws-secret` | the value after `aws_secret_access_key =`, 30 or more characters | the key |
+| `gitlab-pat` | `glpat-` and 20 or more | |
+| `notion-token` | `ntn_` and 40 or more | |
+| `linear-key` | `lin_api_` and 30 or more | |
+| `saml-request` | the value of `SAMLRequest=`, 20 or more characters | the key |
+| `vpn-auth-challenge` | what follows `CRV1:`, the AWS Client VPN re-authentication challenge | `CRV1:` |
+| `bearer` | 20 or more characters after `Bearer` | `Bearer` |
+| `private-key` | a PEM private key's body | the BEGIN and END lines |
+| `url-password` | the password in `scheme://user:password@host`, for any scheme | everything else |
+
+- **A length floor keeps prose out.** `ntn_short`, a bare `SAMLRequest=` and "the bearer of bad
+  news" are left as they are.
+- **An AWS secret key has no shape of its own.** It is found after its name, not bare.
+- **`saml-request` and `vpn-auth-challenge` are not bearer credentials.** A SAML request names
+  the identity provider, the service provider and the local endpoint, which is what a phishing
+  payload is built from. The VPN challenge carries a session identifier. Both appear bare in a
+  log line or a URL, where no name rule reaches.
+
+### Names
+
+A credential with no shape is known only by the name it is assigned to.
+
+- **The words:** `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY`, `CREDENTIAL`,
+  anywhere in a name in capitals: `DB_PASSWORD`, `GITHUB_TOKEN`, `PASSWORD`,
+  `GOOGLE_APPLICATION_CREDENTIALS`.
+- **`PAT`** must end the name, after an underscore or as the whole name: `NOTION_PAT`, `PAT`.
+  Inside the list above it would also take `SOME_PATH`, `MY_PATHS` and `COMPATIBLE`.
+- **Never a list of names.** A list cannot name what the next project calls its secret.
+- **A name is read from the start of its run of capitals, digits and underscores.** It may
+  follow whitespace, a quote, an `=`, a comma or a bracket.
+
+A redacted name rule reads `DB_PASSWORD=<REDACTED:by-name>`: the name stays, and only the value
+goes.
+
+## The filter
+
+```
+<command> 2>&1 | redact-secrets
+redact-secrets < file
+redact-secrets --shapes-only < file
+redact-secrets --rules | --version | --help
+```
+
+It reads standard input and writes it to standard output:
+
+- **It substitutes, and drops one thing:** the body lines of a private key. Text with no
+  credential in it comes out byte for byte, bytes that are not UTF-8 included. A last line with
+  no newline gets none.
+- **It streams.** Each run of whole lines is redacted, written and flushed as it arrives, so a
+  slow command's output is not held back.
+- **Its exit status says nothing about what it found.** 0; 64 for a usage error; 141 when the
+  reader of its output leaves early (`| head -1`), as for a command killed by SIGPIPE; 130
+  after an interrupt. Any other failure is a Python traceback and status 1. Use
+  `set -o pipefail` or `PIPESTATUS` for the status of the command in front of it.
+- **One empty argument is the same as none**, so a script may pass a flag that is sometimes
+  empty. Any other argument, or a second one, is a usage error.
+
+### How it reads names
+
+In a pipe whitespace is real, and a value ends at it. The name rules run in this order:
+
+1. **`"NAME=a value"`**, a whole assignment inside quotes, as `docker inspect` prints an
+   environment. The value runs to the quote that opened the string, which is kept.
+2. **`NAME="a quoted value"`**, to its closing quote. The quotes go with the value. Three
+   quotings are read: `"…"`, `'…'`, and `\"…\"` as JSON output spells it.
+3. **`NAME=value`**, to the next whitespace. A quote that never closes falls to this rule.
+4. **`"name": "value"`**, a quoted key in any letter case: JSON, a Python dict as it prints,
+   and JSON carried inside a JSON string.
+5. **`name: value`** or **`name = value`** where the key opens its line, in any letter case:
+   YAML, TOML, an ini file, a `.env` file in lower case.
+
+| Input | Output |
+|---|---|
+| `"DB_PASSWORD=correct horse",` | `"DB_PASSWORD=<REDACTED:by-name>",` |
+| `export DB_PASSWORD="correct horse" # set` | `export DB_PASSWORD=<REDACTED:by-name> # set` |
+| `Environment=GH_TOKEN=abc123 and more` | `Environment=GH_TOKEN=<REDACTED:by-name> and more` |
+| `{"password": "correct horse battery"}` | `{"password": "<REDACTED:by-name>"}` |
+| `  token: hunter2hunter2` | `  token: <REDACTED:by-name>` |
+| `client-secret = 'correct horse battery'` | `client-secret = '<REDACTED:by-name>'` |
+
+Rules 4 and 5 are stricter than the first three, because keys in lower case are far more common
+in ordinary output than names in capitals:
+
+- the value must be at least 8 characters, so `"token_type": "bearer"` and `token: null` stay;
+- a number is not a quoted value, so `"max_tokens": 4096` stays;
+- a placeholder stays: a value that opens with `$`, `<`, `*`, `%`, `xxx`, `your-`, `REDACTED`
+  or `...`, such as `$DB_PASSWORD`, `********` and `your-token-here`.
+
+Three more things it does:
+
+- **A NUL byte separates entries as whitespace does.** `/proc/<pid>/environ` spells an
+  environment that way.
+- **A private key across lines.** The header's line is cut after the header, the lines of
+  base64 below it are dropped, and the END line is kept. A line number in front of each line,
+  as `cat -n` prints, does not hide the key. A key in the old encrypted PEM format loses its
+  `Proc-Type` and `DEK-Info` lines and its body too: it is encrypted under a passphrase, and a
+  weak passphrase can be searched for.
+
+  ```
+  -----BEGIN … PRIVATE KEY-----<REDACTED:private-key>
+  -----END … PRIVATE KEY-----
+  ```
+
+- **`--shapes-only`** applies the shape rules and no name rule. It is for a gate over text at
+  rest, such as a file about to be committed, where prose like `FOO_TOKEN=value` would be
+  withheld forever by a name rule. Such a gate cannot count shape markers in the full output:
+  the name rules run last and overwrite the marker on a line like `GH_TOKEN=gho_…`.
+
+### What the filter is known to pass
+
+Pinned by rows in its state table where a row can pin it:
+
+- a key in lower case in the middle of a line: `note that password = … here`;
+- a command-line flag's value: `mysql --password=…`;
+- a query string's parameter in lower case: `?access_token=…`;
+- a value under 8 characters after a key in lower case;
+- an AWS secret key that does not follow its name;
+- a private key whose lines carry anything but a line number or indentation in front of them.
+
+It also errs the other way, on purpose:
+
+- **A name in capitals is redacted whatever its value**, so `TOKENIZERS_PARALLELISM=false`
+  comes out redacted.
+- **A line that quotes a key's header is cut after the header**, and a line of one word right
+  under a bare header is dropped as if it were the key's.
+- **A value runs to the next whitespace.** Read over a transcript's JSON line, that is past the
+  end of the string the value sits in, and the record's closing quote goes with it. A
+  transcript belongs to the scrub, never to the filter.
+
+In a pipe each of these costs masked text on a screen.
+
+### Using it with a hook
+
+The filter redacts what is piped through it. A `PreToolUse` hook is what makes an agent pipe:
+it refuses the commands that print credentials, unless the command names the filter. This is a
+minimal one for Claude Code, to show the shape. It is a papercut guard, not a boundary: it
+knows a handful of commands, and any command that mentions the filter passes.
+
+```bash
+#!/usr/bin/env bash
+# ~/.claude/hooks/print-through-the-filter.sh, registered for PreToolUse on Bash.
+PRINTS_CREDENTIALS='(^|[;&|[:space:]])(gh auth token|gh auth status[^|;&]*--show-token|printenv|env([[:space:]]+2>&1)?[[:space:]]*($|[|;&]))'
+command="$(jq -r '.tool_input.command // empty' 2>/dev/null)" || exit 0
+[[ "$command" =~ $PRINTS_CREDENTIALS ]] || exit 0
+[[ "$command" == *redact-secrets* ]] && exit 0
+jq -n '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+  permissionDecisionReason: "This prints credentials, and everything printed is recorded in the transcript. Pipe it through the filter: <command> 2>&1 | redact-secrets"}}'
+```
+
+For a maintained guard with far more rules, see the projects the README links, and add the rule
+above to the one you choose.
+
+## The scrub
+
+```
+scrub-transcript-secrets [--dry-run]         survey; rewrites nothing
+scrub-transcript-secrets --apply             rewrite
+scrub-transcript-secrets --root PATH …       a transcript root: a directory of *.jsonl, or one file
+scrub-transcript-secrets --text-root PATH …  a root whose every regular file is read as text
+scrub-transcript-secrets --json              the summary as one JSON object, on the last line
+scrub-transcript-secrets --rules | --version
+```
+
+A dry run rewrites no file under any root. It does write to its state directory: the lock, a
+line in the log, and the record of files it read clean, which the next run trusts.
+
+### Where it looks
+
+Claude Code keeps its files in a config dir: `~/.claude`, or whatever `CLAUDE_CONFIG_DIR` names
+for a session. In each config dir the scrub reads five places:
+
+| Place | Read as | Waits before reading |
+|---|---|---|
+| `projects/` | transcripts (`*.jsonl`), and the tool output spilled beside them in `tool-results/` | no |
+| `history.jsonl` | the prompt history | no |
+| `paste-cache/` | pasted text | no |
+| `file-history/` | checkpoints: the copies a rewind writes back | 72 hours unchanged |
+| `jobs/` | background jobs' records, never a job's `tmp/` | 72 hours unchanged |
+
+- **`~/.claude` is always searched.** To add config dirs, list them in
+  `~/.config/secret-redaction/config-dirs`, one directory or glob per line, with `~` for the
+  home directory. Blank lines and lines starting with `#` are skipped.
+- **The list only adds, and it is strict.** With no list, `~/.claude` is still covered. A list
+  that cannot be read, or holds a line that is not an absolute path, or holds a plain path that
+  names no directory, stops the run with exit 2: read loosely, it would be a narrower sweep
+  that looks like a full one. Name a directory that may be absent by a glob.
+- **`CLAUDE_CONFIG_DIR` is never read.** A timer has no session, and a run by hand should cover
+  what the timer covers.
+- **A root named on the command line or in the environment replaces discovery whole**, never
+  waits, and must exist.
+- **No symlink is followed**, to a file or to a directory, under any root. A root itself may be
+  a link: it is resolved once.
+
+The wait is for files Claude Code may still use. A checkpoint is written back over a working
+file by a rewind, and a job's file may be a running job's working copy. Age is read from the
+file's change time, because a checkpoint keeps the modification time of the file it copied.
+
+### How it reads a file
+
+- **A `.jsonl` file** is JSON lines, wherever it is. Inside a JSON string there is no real
+  whitespace in front of a name, and a newline is the two characters `\n`. So a bare value
+  ends at a quote, a backslash, whitespace or a separator (`,` `;` `)` `}` `]`), and a quoted
+  value (`NAME=\"…\"`, `NAME='…'`) at its closing quote.
+- **Any other file** is plain text, with the same rules, real quotes, and a form of
+  `private-key` for a key across real lines.
+- **In `file-history/` and `jobs/`** a file may be written back over working code. There a
+  quoted value is read only on a whole assignment line (`export NAME="…"  # comment`), and a
+  value that opens with a bracket is taken for code: a regex class, a template, a call.
+
+What bounds a false positive, since the scrub keeps no copy:
+
+- only the value is replaced, and the name stays;
+- a value under 8 characters is left alone: `MAX_TOKENS=4096`, `TOKENIZERS_PARALLELISM=false`;
+- a placeholder is left alone: a value that opens with `$`, `<`, `*`, `%`, `xxx`, `your-`,
+  `REDACTED`, `...` or `&lt;`.
+
+Knowingly accepted:
+
+- a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
+  replaced. Exempting values that start with `/` would exempt base64 secrets too;
+- one word alone on the line under a private key's header is taken for the key's body. A
+  header followed by a line of several words is left alone.
+
+### What the scrub is known to leave
+
+The scrub runs unattended and is the last measure, so this list matters more than the filter's:
+
+- **A key in lower case**, quoted or not: `{"access_token": "…"}`, `password: …`,
+  `api_key = …`. The filter reads these; the scrub does not, because a rewrite cannot be put
+  back and such keys are common in ordinary text.
+- **A value under 8 characters** after a name: `DB_PASSWORD=hunter2`.
+- **What follows a separator.** A bare value ends at `,` `;` `)` `}` `]`: of
+  `DB_PASSWORD=abcdefgh,ijklmnop` the part after the comma stays, and `DB_PASSWORD=abc;defgh…`
+  is left whole, since fewer than 8 characters stand before the separator.
+- **A value that opens like a placeholder:** `$`, `<`, `*`, `%`, `xxx`, `your-`, `REDACTED`,
+  `...`. A generated password can open with any of them. Inside single quotes `$`, `*`, `%` and
+  `<` are taken literally and the value is replaced.
+- **A quoted value inside JSON inside JSON** (`NAME=\\\"…\\\"`).
+- **An AWS secret key that does not follow its name.**
+- **A private key in the old encrypted PEM format** (`Proc-Type` and `DEK-Info` headers). Its
+  body stays, encrypted under its passphrase, and a weak passphrase can be searched for. The
+  filter drops such a body; the scrub does not.
+- **A transcript whose last line was cut short**, when it also holds a credential. Its lines do
+  not all parse, so it is refused on every run until the line is completed or removed.
+- **A file under a symlink**, and a file in a config dir the list does not name.
+
+Three consequences of a rewrite, to know before arming it:
+
+- **A rewritten file gets a new modification time.** Anything that sorts or expires transcripts
+  by it sees a scrubbed transcript as new.
+- **A checkpoint is rewritten after 72 hours, and a later rewind writes the rewritten text
+  back**, a false positive included: `NAME=some.call(` in a language that writes no spaces
+  around `=`.
+- **Whether a session whose transcript was scrubbed still resumes cleanly has not been
+  verified** for every kind of record a transcript holds.
+
+### How it rewrites a file
+
+In place, through the same inode, never by a rename: a rename would leave a live session
+appending to a file nobody reads.
+
+1. **It never prints a matched value.** Output is counts, file names, rule labels and variable
+   names.
+2. **It refuses what it cannot rewrite safely.** A `.jsonl` file whose scrubbed form would not
+   parse as JSON, line by line, is refused. So is a text file with a NUL byte and a match.
+3. **It checks the file again before writing.** Size, modification time and inode are compared
+   after the read and again after the backup. A transcript a live session is appending to will
+   have changed, and is skipped: rewritten from a stale read, it would lose what was appended.
+   A skip is the normal case on a busy machine, exits 0, and is caught by the next run.
+4. **A backup never outlives the rewrite.** The file is copied beside itself (`.prescrub`,
+   readable by its owner alone), rewritten, read back, and the backup is shredded at once. A
+   failed check restores the file from the backup first. A backup that will not go is reported,
+   and an applying run exits 1.
+5. **What a session appends after the copy has landed stays.** The check is that the file
+   begins with what was written. The file's record is the one taken before the append, so the
+   next run reads it again.
+6. **An interrupted run is repaired by the next one.** A leftover backup is shredded only once
+   the file beside it is seen to be finished or untouched. A file left part-written is restored
+   from it first. A file that is neither is left with its backup, both untouched, and reported:
+   a backup is never written over.
+7. **It runs alone.** A lock in the state directory stops a second run with exit 2. The lock is
+   per state directory: two runs given different state directories are not kept apart.
+
+One window is not closed: an append that lands during the copy itself is partly written over,
+the check fails, and the file is restored from its backup without the appended record. The copy
+is one `sendfile` of a staged file, as quick as a single write.
+
+Under a transcript root, every `*.prescrub` file is taken for a leftover backup of this tool,
+and is shredded when no file stands beside it. Under a root read as text, one is taken for a
+backup only when its original is beside it.
+
+`shred` is used so that a backup does not linger in a deleted file's blocks on a filesystem that
+overwrites in place. On a copy-on-write filesystem or an SSD it promises little. The threat this
+tool is built for is a later reader of the files, not forensics.
+
+Every file is read in blocks of about 1 MiB that end at a newline, so memory does not grow with
+the size of a file. A single line is held whole, however long it is.
+
+### Only what changed is read
+
+A file read clean is recorded by path, size, modification time and inode, under a digest of the
+tool's own code. The next run reads only what is new or changed. Any update of the tool reads
+everything again, a changed rule included. The record does not note how a file was read: a
+checkpoint read clean by a discovered run is not read again by a `--text-root` run that names
+it, until it changes.
+
+### Exit status, state and environment
+
+| Exit | Meaning |
+|---|---|
+| 0 | Ran clean. Skips are included, and so is a dry run that found a leftover backup. |
+| 1 | A file was refused or rolled back, or an applying run left a backup on disk. |
+| 2 | Could not run: no root exists, a named root does not exist, the list of config dirs cannot be used, `shred` is missing, the state directory cannot be created, another run holds the lock, or `SCRUB_SETTLE_HOURS` is not a number. Never a pass. |
+
+The state directory is `~/.local/state/scrub-transcript-secrets` (`$XDG_STATE_HOME` moves it).
+It holds the lock, the record (`seen.json`), and `log`, one line per run:
+
+```
+2026-01-02T03:10:11Z mode=apply roots=5 scanned=212 unchanged=11840 settling=37 scrubbed=3 replacements=9 skipped=4 refused=0 shred_failed=0
+```
+
+| Variable | Effect |
+|---|---|
+| `SCRUB_TRANSCRIPT_ROOTS` | colon-separated transcript roots, replacing discovery |
+| `SCRUB_TEXT_ROOTS` | colon-separated text roots, replacing discovery |
+| `SCRUB_CONFIG_DIRS_FILE` | the list of extra config dirs, in place of the one under `~/.config` |
+| `SCRUB_SETTLE_HOURS` | how long a checkpoint or a job's file must go unchanged (72) |
+| `SCRUB_TRANSCRIPT_STATE` | the state directory |
+| `SCRUB_SELF_TRANSCRIPT` | a file whose path holds this text is left alone, and not counted |
+| `SCRUB_TRANSCRIPT_PRE_WRITE_HOOK` | a test seam: a shell command run at three points of each rewrite. Never set it |
+
+### The timer
+
+`install.sh` links `scrub-transcript-secrets.service` and `.timer` as systemd user units and
+arms nothing. `install.sh --arm` enables the timer, which runs `--apply` once a day at about
+03:00.
+
+- **Daily, at night**, because the useful work of a run falls as the number of live sessions
+  rises: their transcripts are the ones skipped.
+- **A missed night costs nothing.** The run is repeated safely, and the next one catches up.
+- **A machine with neither `~/.claude/projects` nor a list of config dirs skips the unit**,
+  which is not a failure.
+- **The timer runs in the user manager's environment, not your shell's.** The unit has a PATH of
+  its own, and `--arm` checks that `python3` and `shred` are on it. If your shell sets
+  `XDG_CONFIG_HOME` or `XDG_STATE_HOME` and the user manager has other values, the timer reads
+  another list and keeps another state directory than a run by hand.
+- **Watch it** with `journalctl --user -u scrub-transcript-secrets.service -e`.
+- **To disarm it**, use `install.sh --disarm`. A plain `systemctl --user disable` also removes
+  the unit's link, because the unit file is a link.
+
+## Measurements
+
+Taken on one laptop (x86-64, Python 3.14), to say what the filter costs:
+
+- **Start-up:** 25 to 35 ms for `redact-secrets </dev/null`, of which the interpreter and its
+  `re` module are about 12.
+- **Throughput:** about 27 MB/s on ordinary log lines. A run of lines with none of a
+  credential's words in it skips the name rules, which are the slow ones.
+
+The scrub reads only what changed since its last run, in time proportional to what it reads: a
+row in its state table holds a run of 300,000 capitals to seconds.
+
+## Tests
+
+The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
+pins, run against the commands as a user runs them. Each asserts its own row total.
+
+- `scripts/test-redact-secrets.sh` (158 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (258 checks): the scrub.
+- `scripts/test-install.sh` (47 checks): `install.sh`.
+
+Every fixture shaped like a real credential is assembled at run time, so that the repository's
+own secret scan stays quiet over its test data; the few literal values are plain words. No
+suite reads a real transcript or reaches a real user manager: the home directory is a
+throwaway, and `systemctl` is a stand-in.
+
+`scripts/check-state-table-totals.sh` holds every suite to asserting its total, and
+`scripts/shellcheck-bounded.sh` runs shellcheck under a memory bound, because a large table can
+drive an unbounded run to several GB.

@@ -1,0 +1,1788 @@
+#!/usr/bin/env bash
+#
+# scripts/test-scrub-transcript-secrets.sh
+# ========================================
+#
+# State table for the scrub, bin/scrub-transcript-secrets.
+#
+# HERMETIC, AND IT HAS TO BE. The subject rewrites Claude Code transcripts in
+# place. Every row here runs against a throwaway tree under mktemp, and nothing
+# in this file ever names a real config dir. A suite that could touch a real
+# transcript is one nobody should run.
+#
+# THE FIXTURE CREDENTIALS ARE ASSEMBLED AT RUNTIME: this file must contain no
+# literal that `gitleaks` or `detect-private-key` would flag over its own test
+# data. A pre-commit hook that trips on the test data for the secret tooling is
+# how the secret tooling stops being testable.
+#
+# WHAT EACH GROUP IS FOR
+# ----------------------
+#   catches      all fifteen shapes and the name rules, and the one row that is
+#                the entire premise of the tool: a name-rule credential inside a
+#                JSON string, which the filter cannot see. That row asserts
+#                BOTH halves, so the premise cannot rot silently. Shape rows are
+#                driven by SHAPE_FIXTURES, one entry per rule, and a row in
+#                `one table` asserts that it covers every rule the subject
+#                advertises.
+#   leaves alone placeholders, the names PAT must not reach, and byte-for-byte
+#                idempotence on a second run. Most of a redactor's value is in
+#                what it does not touch.
+#   discretion   refuse, roll back, skip: the paths where it declines. The
+#                live-session skip is reachable only through the documented
+#                test seam; a branch that cannot be tested is not tested.
+#   hygiene      no backup survives, and a leftover one from an interrupted
+#                run is swept, after a part-written transcript beside it is
+#                restored from it, and never when the transcript is unexplained.
+#   incremental  a transcript read clean is not read again until it changes or
+#                the scrubber does, and no file is ever held whole in memory.
+#                "Not read" is seen from outside: the recorded files are made
+#                unreadable, so a run that opened one would say SKIP.
+#   contract     exit codes, the audit line, and nested roots.
+#   more places  prompt history, pastes, checkpoints and jobs: a root that is
+#                one file, a root read as text (a private key across real
+#                lines, a binary file refused, a .jsonl still parse-checked),
+#                and the wait before a checkpoint or a job's file is touched.
+#   discovery    the config dirs: the built-in one, and the list that adds more.
+#   one table    the scrub and the filter advertise the same rules.
+#   counts       the row total, and the two numbers the guide quotes back.
+#
+# HOME IS A THROWAWAY DIRECTORY, for the whole suite, and every variable the
+# subject reads is unset first. The discovery rows point HOME at a fake tree of
+# their own, and every other row names its roots. A scrubber that ignored the
+# roots it was given (a mutant, say) would otherwise fall back to discovering
+# the real ~/.claude, and some rows pass --apply.
+#
+# Every row is one `check`. A row that silently stops running is otherwise
+# indistinguishable from a row that passes, so the total is asserted at the end.
+#
+# Requires: bash, python3 and GNU coreutils (shred, stat -c, touch -d). Linux.
+#
+# Usage: scripts/test-scrub-transcript-secrets.sh
+# Exit:  0 every row passed, 1 a row failed, 2 could not run.
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Overridable, so that a candidate can be tested where it is.
+SCRUB="${SCRUB:-$REPO/bin/scrub-transcript-secrets}"
+REDACT="${REDACT:-$REPO/bin/redact-secrets}"
+# The package the launchers run, which one row copies and changes.
+PACKAGE_SOURCE="$REPO/src"
+
+PASS=0; FAIL=0
+ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()   { printf '  \033[1;31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+check() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 — expected '$3', got '$2'"; fi; }
+fatal() { printf '\033[1;31mFATAL\033[0m: %s\n' "$*" >&2; exit 2; }
+
+# One name per `command -v` call: with two operands the shells disagree about
+# both the output and the status, so a two-name check is a silent pass.
+for tool in python3 shred; do
+    command -v "$tool" >/dev/null 2>&1 || fatal "$tool is required to run this suite"
+done
+PY="$(command -v python3)"
+# Absolute, because a row runs the subject from another directory.
+[[ "$SCRUB" == /* ]] || SCRUB="$PWD/$SCRUB"
+[[ -x "$SCRUB" ]] || fatal "not executable: $SCRUB"
+[[ -x "$REDACT" ]] || fatal "not executable: $REDACT"
+[[ -d "$PACKAGE_SOURCE/secret_redaction" ]] || fatal "no package at $PACKAGE_SOURCE"
+
+# Everything the subject reads from the environment, so that no row inherits a
+# root, a list of config dirs or a state dir from the machine it runs on.
+unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTLE_HOURS \
+      SCRUB_TRANSCRIPT_STATE SCRUB_SELF_TRANSCRIPT SCRUB_TRANSCRIPT_PRE_WRITE_HOOK \
+      XDG_CONFIG_HOME XDG_STATE_HOME
+
+# The two numbers this suite asserts about itself, and that the guide quotes
+# back. Both live here rather than beside the totals assertion because
+# EXPECTED_RULES is read by the `one table` group, which runs long before it.
+# `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
+# a check that silently stopped running.
+EXPECTED_ROWS=258
+EXPECTED_RULES=16
+
+T="$(mktemp -d)" || fatal "cannot create a temp dir"
+trap 'rm -rf "$T"' EXIT
+ROOT="$T/projects"
+STATE="$T/state"
+export HOME="$T/home-of-the-suite"
+mkdir -p "$HOME" || fatal "cannot create the suite's HOME"
+
+# --- fixture credentials, none of them a literal in this file ---------------
+GHO="gho_$(printf 'A%.0s' {1..36})"
+PAT="github_pat_$(printf 'B%.0s' {1..30})"
+ANT="sk-ant-$(printf 'C%.0s' {1..40})"
+XOX="xoxb-$(printf '1%.0s' {1..20})"
+GLP="glpat-$(printf 'D%.0s' {1..24})"
+NTN="ntn_$(printf 'e%.0s' {1..43})"
+LIN="lin_api_$(printf 'f%.0s' {1..40})"
+# 32 hex-ish characters: no distinctive shape at all, which is the point. This
+# is the class that only a NAME rule can reach.
+SHAPELESS="$(printf 'ab%.0s' {1..16})"
+# A passphrase: words with spaces between them, so only a quote can bound it.
+SPACED="horse$SHAPELESS battery$SHAPELESS"
+# Assembled the same way and for the same reason, the PEM header especially:
+# `detect-private-key` refuses the whole header as a SUBSTRING, so it must not
+# appear spelled out here, not even in a comment that explains why. Prose about
+# a secret trips the same check the secret does.
+AKID="AKIA$(printf 'Q%.0s' {1..16})"
+ASID="ASIA$(printf 'Q%.0s' {1..16})"
+AWSSEC="$(printf 'z%.0s' {1..40})"
+SAMLV="fZ%2B$(printf 'a%.0s' {1..24})"
+VPNCHAL="R:instance-abc,U:$(printf 'd%.0s' {1..24})"
+BTOK="$(printf 't%.0s' {1..32})"
+KEYTYPE="RSA"
+PEMHDR="-----BEGIN $KEYTYPE PRIVATE KEY-----"
+PEMFTR="-----END $KEYTYPE PRIVATE KEY-----"
+PEMB64="$(printf 'M%.0s' {1..64})"
+URLPW="$(printf 'p%.0s' {1..20})"
+
+# --- helpers ---------------------------------------------------------------
+# A transcript line. The body is embedded in a JSON string, so a `\n` written
+# here is the two characters backslash-n, exactly as Claude Code records a
+# multi-line command -- which is the condition the filter cannot see past.
+line() { printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$1"; }
+
+fresh() {
+    rm -rf "$ROOT" "$STATE"
+    mkdir -p "$ROOT/proj" "$STATE"
+}
+
+# Prints combined output and returns the subject's exit status. It must NOT
+# stash the status in a variable: every capturing caller runs it in a command
+# substitution, where an assignment cannot reach this shell, and the row would
+# then read whatever the PREVIOUS run left behind -- green for the wrong reason.
+run() {
+    SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+        "$SCRUB" "$@" 2>&1
+}
+
+manifest() { find "$ROOT" -type f -exec sha256sum {} + 2>/dev/null | sort; }
+# Named fields of a --json run's summary (its last line), joined by `:`. A field
+# the summary lacks prints `-`, so an older scrubber reads as itself, not as 0.
+summary() {
+    tail -n 1 | "$PY" -c 'import json,sys
+d = json.load(sys.stdin)
+print(":".join(str(d.get(k, "-")) for k in sys.argv[1:]))' "$@" 2>/dev/null || echo "NOT A SUMMARY"
+}
+logline()  { tail -n 1 "$STATE/log" 2>/dev/null; }
+# A SECOND RUN READS NOTHING unless the record is forgotten first: a rewritten
+# file's stat goes into the record, so the next run skips it, and a row about a
+# second pass would then pass without reading a byte. Each such row forgets the
+# record and asserts that the file was read.
+forget_record() { rm -rf "$STATE" && mkdir -p "$STATE"; }
+read_and_replaced() {
+    logline | grep -o -e 'scanned=[0-9]*' -e 'replacements=[0-9]*' | paste -sd ' ' -
+}
+
+# "ok" only if EVERY non-blank line parses. Anything else -- a mangled record,
+# an unreadable file -- is not a pass, so the row names what it got.
+json_ok() {
+    "$PY" -c 'import json,sys
+[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+print("ok")' "$1" 2>/dev/null || echo "NOT JSON"
+}
+
+echo "=== catches: all fifteen shapes, the same set the filter carries ==="
+
+# One entry per shape rule: label|payload|the value that must disappear.
+# KEYED rules (aws-secret, saml-request, vpn-auth-challenge, bearer,
+# private-key, url-password) keep their key and replace only the value, so the
+# needle is the value alone -- a rule that redacted the key instead would still
+# print its marker, and only this column would notice.
+#
+# Payloads embed `\n` as the two characters backslash-n, exactly as Claude Code
+# records a multi-line command: that is the condition every rule here has to
+# survive, and the condition the filter's name rules cannot see past.
+SHAPE_FIXTURES=(
+    "github-token|a token $GHO here|$GHO"
+    "github-pat|a token $PAT here|$PAT"
+    "anthropic-key|a token $ANT here|$ANT"
+    "slack-token|a token $XOX here|$XOX"
+    "aws-access-key-id|aws sts\\nkey id $AKID\\nend|$AKID"
+    "aws-temp-key-id|assumed a role, $ASID, expiring|$ASID"
+    "aws-secret|credentials\\naws_secret_access_key=$AWSSEC\\nregion=x|$AWSSEC"
+    "gitlab-pat|a token $GLP here|$GLP"
+    "notion-token|a token $NTN here|$NTN"
+    "linear-key|a token $LIN here|$LIN"
+    "saml-request|GET /sso?SAMLRequest=$SAMLV&RelayState=x|$SAMLV"
+    "vpn-auth-challenge|log AUTH_FAILED,CRV1:$VPNCHAL please re-auth|$VPNCHAL"
+    "vpn-auth-challenge|OvpnEvent { info: \\\"CRV1:$VPNCHAL\\\" }|$VPNCHAL"
+    "bearer|curl -H 'Authorization: Bearer $BTOK' https://x|$BTOK"
+    "private-key|key follows:\\n$PEMHDR\\n$PEMB64\\n$PEMFTR\\ndone|$PEMB64"
+    "url-password|clone https://svc:$URLPW@git.example.com/r.git|$URLPW"
+    "url-password|DATABASE_URL=postgres://app:$URLPW@db.internal/app|$URLPW"
+)
+
+for fx in "${SHAPE_FIXTURES[@]}"; do
+    label="${fx%%|*}"; rest="${fx#*|}"
+    payload="${rest%|*}"; needle="${rest##*|}"
+    fresh
+    line "$payload" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "shape $label is replaced" \
+          "$(grep -c "REDACTED:$label" "$ROOT/proj/s.jsonl")" "1"
+    check "...and the $label value itself is gone" \
+          "$(grep -cF -- "$needle" "$ROOT/proj/s.jsonl")" "0"
+done
+
+# All fifteen in one file, which is the only place their INTERACTION is tested:
+# the rules run in sequence over the whole byte blob, so one rule's replacement
+# is the next rule's input. This is also where idempotence is proved for the
+# shapes that keep a key: every one of their value classes excludes `<` for
+# exactly this row, because a rule that matches its own output again reports
+# replacements it did not make on every nightly run forever.
+fresh
+: > "$ROOT/proj/s.jsonl"
+for fx in "${SHAPE_FIXTURES[@]}"; do
+    rest="${fx#*|}"
+    line "${rest%|*}" >> "$ROOT/proj/s.jsonl"
+done
+run --apply >/dev/null
+seen=0
+for fx in "${SHAPE_FIXTURES[@]}"; do
+    label="${fx%%|*}"
+    grep -q "REDACTED:$label" "$ROOT/proj/s.jsonl" && seen=$((seen+1))
+done
+check "all ${#SHAPE_FIXTURES[@]} shapes fire in one file, side by side" \
+      "$seen" "${#SHAPE_FIXTURES[@]}"
+survived=0
+for fx in "${SHAPE_FIXTURES[@]}"; do
+    rest="${fx#*|}"
+    grep -qF -- "${rest##*|}" "$ROOT/proj/s.jsonl" && survived=$((survived+1))
+done
+check "...and not one of their values survives" "$survived" "0"
+check "...and every line still parses as JSON" "$(json_ok "$ROOT/proj/s.jsonl")" "ok"
+cp "$ROOT/proj/s.jsonl" "$T/allshapes.jsonl"
+forget_record
+run --apply >/dev/null
+check "...a second run over all of them is a byte-for-byte no-op" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/allshapes.jsonl" && echo same || echo changed)" "same"
+check "...and counts nothing, so no rule re-matched its own replacement" \
+      "$(read_and_replaced)" "scanned=1 replacements=0"
+
+# private-key is the shape that differs most between the two places, and these
+# two rows are what stop it regressing to the pipe's form. `.*` to end of line
+# is right in a pipe and wrong here: inside a JSON string the end of the line is
+# the end of the RECORD, so it swallows the closing `"}`, the parse check
+# refuses the whole file, and the key stays on disk while the run reports a
+# refusal.
+fresh
+line "key follows:\\n$PEMHDR\\n$PEMB64\\n$PEMFTR\\nand prose after it" \
+    > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a PEM body is replaced without eating the rest of the JSON record" \
+      "$(grep -c 'and prose after it' "$ROOT/proj/s.jsonl")" "1"
+# `--` because the END marker begins with five dashes: without it grep reads
+# the needle as an option bundle and the row fails with an empty result, which
+# is not the same thing as the marker being absent.
+check "...keeping the END marker, so the line still reads as what it was" \
+      "$(grep -cF -- "$PEMFTR" "$ROOT/proj/s.jsonl")" "1"
+
+# A PEM cut off by the end of the record has no END marker at all. It must
+# still be redacted, and must still stop at the JSON string boundary.
+fresh
+line "truncated key:\\n$PEMHDR\\n$PEMB64" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a truncated PEM is redacted and the record still parses" \
+      "$(json_ok "$ROOT/proj/s.jsonl")" "ok"
+check "...with its body gone" "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl")" "0"
+
+# A key reaches a transcript the way a tool printed it: with a line number in
+# front of every line, indented, or with CRLF line ends. Each spelling must lose
+# its body and nothing else: the END line follows the marker, with no piece of
+# a line number between them. A rule that takes only the bare spelling adds its
+# marker after the header, leaves the key, and never looks at the record again.
+KEY_SPELLINGS=(
+    "with numbered lines|     1\\t$PEMHDR\\n     2\\t$PEMB64\\n     3\\t$PEMB64\\n     4\\t$PEMFTR"
+    "with numbered lines and an arrow|     1→$PEMHDR\\n     2→$PEMB64\\n     3→$PEMFTR"
+    "with numbered lines and an escaped arrow|     1\\u2192$PEMHDR\\n     2\\u2192$PEMB64\\n     3\\u2192$PEMFTR"
+    "indented|tls:\\n  key: |\\n    $PEMHDR\\n    $PEMB64\\n    $PEMB64\\n    $PEMFTR"
+    "with CRLF line ends|$PEMHDR\\r\\n$PEMB64\\r\\n$PEMB64\\r\\n$PEMFTR"
+)
+for spelling in "${KEY_SPELLINGS[@]}"; do
+    fresh
+    line "${spelling#*|}" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "a private key in a transcript, ${spelling%%|*}, loses its body" \
+          "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(grep -cF "<REDACTED:private-key>$PEMFTR" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+          "0:1:ok"
+done
+
+# What follows a header's line must look like a key's line to be taken for one:
+# base64 to the end of the line. Words after a quoted header stay.
+fresh
+line "the header is:\\n$PEMHDR\\nand then words follow it" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/header-then-words.jsonl"
+run --apply >/dev/null
+check "a header followed by a line of words is left alone" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/header-then-words.jsonl" && echo same || echo changed)" "same"
+# A line number is not a line of base64, though its digits are base64's: a key's
+# line ends where a line or the string ends, never at a tab.
+fresh
+line "     7\\t$PEMHDR\\n     8\\tand then words follow it" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/numbered-header-then-words.jsonl"
+run --apply >/dev/null
+check "a numbered header followed by a numbered line of words is left alone too" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/numbered-header-then-words.jsonl" && echo same || echo changed)" "same"
+
+echo
+echo "=== catches: the names, which is why this tool exists at all ==="
+
+# THE row. Same bytes through both tools. In a pipe a value runs to the next
+# whitespace, and inside a JSON string that is past the end of the string: the
+# filter takes the record's closing quote with the value. This tool replaces
+# the value alone. If either half changes, a transcript could be fed to the
+# filter, or could not be fed to this, and this is where it is caught.
+fresh
+line "ran env\\nEXAMPLE_API_KEY=$SHAPELESS" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/before.jsonl"
+"$REDACT" < "$T/before.jsonl" > "$T/filtered.jsonl"
+check "the filter, read over a transcript line, takes the end of the record with the value (the premise)" \
+      "$(grep -cF "$SHAPELESS" "$T/filtered.jsonl"):$(json_ok "$T/filtered.jsonl")" "0:NOT JSON"
+run --apply >/dev/null
+check "...and this tool replaces the value alone" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "0"
+check "...replacing it by name" \
+      "$(grep -c 'EXAMPLE_API_KEY=<REDACTED:by-name>' "$ROOT/proj/s.jsonl")" "1"
+check "...and the line still parses as JSON" \
+      "$("$PY" -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1]) if l.strip()]; print("ok")' \
+         "$ROOT/proj/s.jsonl")" "ok"
+
+for name in LINEAR_API_KEY GH_TOKEN ANTHROPIC_API_KEY APP_MESSAGING_TOKEN \
+            GITHUB_PERSONAL_ACCESS_TOKEN ANTHROPIC_AUTH_TOKEN; do
+    fresh
+    line "env dump\\n$name=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "name $name is replaced" \
+          "$(grep -c "$name=<REDACTED:by-name>" "$ROOT/proj/s.jsonl")" "1"
+done
+
+fresh
+line "a value ending at a quote: GH_TOKEN=$SHAPELESS\" and then prose" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "the value stops at the closing quote, not at the next real space" \
+      "$(grep -c 'and then prose' "$ROOT/proj/s.jsonl")" "1"
+
+# The name rule is a generic pattern, never a list of names: no list could name
+# what the next project calls its secret. One row per word the alternation
+# carries, so a word dropped from it fails here, not by under-scrubbing quietly.
+for name in DB_PASSWORD OPENAI_API_KEY GITHUB_TOKEN OIDC_CLIENT_SECRET \
+            MYSQL_PASSWD GCP_CREDENTIALS STRIPE_APIKEY; do
+    fresh
+    line "env dump\\n$name=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "no list could name it: $name is replaced by pattern" \
+          "$(grep -c "$name=<REDACTED:by-name>" "$ROOT/proj/s.jsonl")" "1"
+done
+
+# PAT is a rule of its own, for the reason the rule table gives: it must end
+# the name.
+fresh
+line "env dump\\nNOTION_PAT=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "the PAT rule reaches a name no word in the alternation does" \
+      "$(grep -c 'NOTION_PAT=<REDACTED:by-name>' "$ROOT/proj/s.jsonl")" "1"
+
+# A name may be the whole of a credential's word, with nothing in front of it.
+# The name follows an escaped newline here, whose `n` is not part of a word.
+for name in PASSWORD TOKEN SECRET API_KEY PAT; do
+    fresh
+    line "env dump\\n$name=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "a name that is the whole word: $name is replaced" \
+          "$(grep -c "n$name=<REDACTED:by-name>" "$ROOT/proj/s.jsonl")" "1"
+done
+
+# QUOTED VALUES. The bare value stops at a quote, so alone it never reaches
+# `NAME=\"…\"` inside a JSON string, and cuts `NAME='…'` at its first space. A
+# quoted value ends at its own closing quote, may hold spaces, and keeps its
+# quotes.
+fresh
+{
+  line "cat .env\\nOIDC_CLIENT_SECRET=\\\"$SPACED\\\"\\nend"
+  line "and under a _PAT name: NOTION_PAT=\\\"$SPACED\\\""
+} > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a value in escaped double quotes, inside a JSON string, is replaced whole" \
+      "$(grep -c -F -e "horse$SHAPELESS" -e "battery$SHAPELESS" "$ROOT/proj/s.jsonl")" "0"
+check "...keeping its escaped quotes around the marker" \
+      "$(grep -cF 'OIDC_CLIENT_SECRET=\"<REDACTED:by-name>\"\nend' "$ROOT/proj/s.jsonl")" "1"
+check "...and the line still parses as JSON" "$(json_ok "$ROOT/proj/s.jsonl")" "ok"
+
+# An escape inside the value is a unit of it: here an escaped backslash, in
+# each quoting a transcript has.
+fresh
+{
+  line "env\\nGH_TOKEN=\\\"pa\\\\\\\\ss $SPACED\\\"\\nend"
+  line "export SMTP_PASSWORD='pa\\\\\\\\ss $SPACED' && make"
+} > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a value holding a JSON escape is replaced whole, and the line still parses" \
+      "$(grep -c -F -e "horse$SHAPELESS" -e "battery$SHAPELESS" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+      "0:ok"
+
+# But never `\"`, which ends the value: an escape pair that took it would run
+# on to the last quote on the line.
+fresh
+line "A_TOKEN=\\\"$SHAPELESS\\\" then MODE=\\\"kept as it is\\\"" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a quoted value ends at its first closing quote, not the last on the line" \
+      "$(grep -cF 'A_TOKEN=\"<REDACTED:by-name>\" then MODE=\"kept as it is\"' "$ROOT/proj/s.jsonl")" "1"
+
+# Nor `\n` or `\r`: inside a JSON string they are a line break, and a quoted
+# value closes on its own line. Here each quote after `=` closes a string, and
+# a value read across the break would take part of the next line with it.
+fresh
+{
+  line "cmd = 'export GH_TOKEN='\\n    print('hello world')"
+  line "x \\\"export GH_TOKEN=\\\"\\n    run(\\\"hello there\\\")"
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/linebreak.jsonl"
+run --apply >/dev/null
+check "a quoted value never runs past a line break inside a JSON string" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/linebreak.jsonl" && echo same || echo changed)" "same"
+
+# A value may open with a separator: a generated password can start with `&`
+# or `.`, and refusing them left these on disk.
+fresh
+line "DB_PASSWORD=\\\"&$SPACED\\\" and SMTP_PASSWORD='.$SPACED'" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a quoted value opening with a separator is replaced whole" \
+      "$(grep -c -F -e "horse$SHAPELESS" -e "battery$SHAPELESS" "$ROOT/proj/s.jsonl")" "0"
+
+fresh
+line "export SMTP_PASSWORD='$SPACED' && make" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a single-quoted value is replaced whole, not to its first space" \
+      "$(grep -c -F -e "horse$SHAPELESS" -e "battery$SHAPELESS" "$ROOT/proj/s.jsonl")" "0"
+check "...keeping its quotes and the rest of the line" \
+      "$(grep -cF "SMTP_PASSWORD='<REDACTED:by-name>' && make" "$ROOT/proj/s.jsonl")" "1"
+
+# Text glued to a closing quote is the same value to a shell: `'abc'def` is `abcdef`.
+fresh
+line "export SMTP_PASSWORD='$SHAPELESS'glued$SHAPELESS && make" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "text glued to a closing quote is replaced with the value, and the quotes kept" \
+      "$(grep -cF "glued$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -cF "SMTP_PASSWORD='<REDACTED:by-name>' && make" "$ROOT/proj/s.jsonl")" \
+      "0:1"
+
+# Inside single quotes nothing expands, so `$`, `*`, `%` and `<` open literal
+# text, and a generated password can open with any of them. Before quoted
+# values were read, the opening quote kept these from the placeholder test.
+fresh
+line "A_TOKEN='\$abcdefgh1' B_TOKEN='*abcdefgh1' C_TOKEN='%abcdefgh1' D_TOKEN='<abcdefgh1'" \
+    > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a single-quoted value opening with \$, *, % or < is replaced, not taken for a placeholder" \
+      "$(grep -o "_TOKEN='<REDACTED:by-name>'" "$ROOT/proj/s.jsonl" | wc -l | tr -d ' ')" "4"
+
+# A quote that never closes does not make a value quoted: it falls to the bare
+# grammar.
+fresh
+line "GH_TOKEN='$SHAPELESS and prose after it" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a value after a quote that never closes is still replaced, as a bare one" \
+      "$(grep -cF "GH_TOKEN=<REDACTED:by-name> and prose after it" "$ROOT/proj/s.jsonl")" "1"
+
+# Inside a JSON string an unescaped quote ENDS the string. Read as a value's
+# quote, it would take the JSON between two strings for a value, and the
+# rewritten line would not parse.
+fresh
+printf '{"type":"user","args":["MY_TOKEN=",12345678901,true,"tail"]}\n' > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/jsonquote.jsonl"
+OUT="$(run --apply)"
+check "in a transcript, a bare quote after a name is a string's end, not a value's quote" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/jsonquote.jsonl" && echo same || echo changed):$(grep -c 'REFUSED' <<< "$OUT")" \
+      "same:0"
+
+# For the same reason a single-quoted value never runs past a string's end:
+# this one never closes inside its string, so it is a bare value.
+fresh
+printf '{"type":"user","a":"MY_TOKEN='\''abcdefgh","b":"ijklmnop'\''"}\n' > "$ROOT/proj/s.jsonl"
+OUT="$(run --apply)"
+check "in a transcript, a single-quoted value does not run past its JSON string's end" \
+      "$(grep -cF "MY_TOKEN=<REDACTED:by-name>\",\"b\":\"ijklmnop'" "$ROOT/proj/s.jsonl"):$(grep -c 'REFUSED' <<< "$OUT")" \
+      "1:0"
+
+# A JSON string escapes a backslash as `\\`, so `\\"` at a string's end is an
+# escaped backslash, then the end: never a closing `\"`.
+fresh
+printf '{"type":"user","a":"MY_TOKEN=\\"abcdefgh\\\\"}\n' > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/jsonbackslash.jsonl"
+OUT="$(run --apply)"
+check "in a transcript, an escaped backslash before a string's end is not a closing quote" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/jsonbackslash.jsonl" && echo same || echo changed):$(grep -c 'REFUSED' <<< "$OUT")" \
+      "same:0"
+
+# The counter is keyed by the VARIABLE NAME, not by `by-name`. (`tail -n 1`
+# because --json prints its object after the per-root lines, not instead of
+# them.) With the rule a
+# pattern rather than a list, `--dry-run --json` is the only review surface
+# there is for what an unattended, backup-shredding job would rewrite -- and it
+# is useless if every hit collapses into one bucket.
+fresh
+line "env\\nDB_PASSWORD=$SHAPELESS\\nOPENAI_API_KEY=$SHAPELESS\\nend" \
+    > "$ROOT/proj/s.jsonl"
+check "a dry run names each variable it would rewrite, not just a total" \
+      "$(run --dry-run --json | tail -n 1 | "$PY" -c \
+         'import json,sys; d=json.load(sys.stdin); print(",".join(sorted(d["by_kind"])))')" \
+      "DB_PASSWORD,OPENAI_API_KEY"
+
+echo
+echo "=== leaves alone: most of the value is in what it does not touch ==="
+
+# A value that opens with a bracket is left alone only where a file may be
+# written back over working code (a checkpoint; see "more places"). In a
+# transcript it is still replaced: a generated password can open with one.
+fresh
+line "grep -E '^SERVICE_PASSWORD=[^-a-z0-9]' .env" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a value that opens with a bracket is still replaced in a transcript" \
+      "$(grep -c 'SERVICE_PASSWORD=<REDACTED:by-name>' "$ROOT/proj/s.jsonl")" "1"
+
+fresh
+{
+  # shellcheck disable=SC2016  # the literal $GH_TOKEN is the fixture: an
+  # unexpanded shell variable is one of the placeholders that must survive.
+  line 'a shell variable: GH_TOKEN=$GH_TOKEN stays readable'
+  line 'already done: LINEAR_API_KEY=<REDACTED:by-name>'
+  line 'documentation filler: ANTHROPIC_API_KEY=your-token-here'
+  line 'masked already: GH_TOKEN=xxxxxxxxxxxx'
+  line 'an ellipsis: ANTHROPIC_API_KEY=...redacted'
+  line 'a short value is not a credential: GH_TOKEN=abc'
+  line 'a bare prefix in prose: ntn_ and lin_api_ and gho_'
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/untouched.jsonl"
+run --apply >/dev/null
+check "placeholders, filler and short values are all left alone" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/untouched.jsonl" && echo same || echo changed)" "same"
+
+# The same exemptions inside quotes: the placeholder is judged on what stands
+# between them, and the 8-character floor counts only that.
+fresh
+{
+  # shellcheck disable=SC2016  # the literal $GH_TOKEN is the fixture, as above.
+  line 'a quoted shell variable: GH_TOKEN=\"$GH_TOKEN\" stays readable'
+  line 'quoted filler: OPENAI_API_KEY=\"your-api-key-here\"'
+  line 'quoted and already done: DB_PASSWORD=\"<REDACTED:by-name>\"'
+  line "single-quoted and masked: SMTP_PASSWORD='xxxxxxxxxxxx'"
+  line 'a short quoted value: GH_TOKEN=\"abcdefg\" is not a credential'
+  line 'an empty one: GH_TOKEN=\"\"'
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/untouched-quoted.jsonl"
+run --apply >/dev/null
+check "quoted placeholders, filler and short values are all left alone" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/untouched-quoted.jsonl" && echo same || echo changed)" "same"
+check "...and none of them is counted" "$(logline | grep -o 'replacements=[0-9]*')" "replacements=0"
+
+# The names the rule table's comment pins, and the reason PAT is a separate
+# rule and not another branch of the alternation: inside it, the trailing
+# `[A-Z0-9_]*=` absorbs whatever follows and every one of the first five is
+# redacted. The last two end in PAT without being one: a PAT that is the whole
+# name must not continue a word. A scrubber that mangles ordinary variables is
+# one somebody stops running, and this one runs unattended.
+fresh
+{
+  line 'a path: SOME_PATH=/usr/local/bin/thing'
+  line 'a path list: MY_PATHS=/a/bb:/c/dd'
+  line 'an ordinary word: COMPATIBLE=yesyesyesyes'
+  line 'a regex: PATTERN=abcdefghijk'
+  line 'the big one: PATH=/usr/bin:/bin:/sbin'
+  line 'a setting: COMPAT=yesyesyesyes'
+  line 'another: XPAT=abcdefghijk'
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/patsafe.jsonl"
+run --apply >/dev/null
+check "PATH, SOME_PATH, MY_PATHS, COMPATIBLE, PATTERN, COMPAT and XPAT are all untouched" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/patsafe.jsonl" && echo same || echo changed)" "same"
+
+# The 8-character floor, which is what keeps a rule this wide off the ordinary
+# uses of these words. Neither of these is a credential and neither is long.
+fresh
+{
+  line 'a setting: TOKENIZERS_PARALLELISM=false'
+  line 'a limit: MAX_TOKENS=4096'
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/shortval.jsonl"
+run --apply >/dev/null
+check "...and a short value is not a credential whatever the name suggests" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/shortval.jsonl" && echo same || echo changed)" "same"
+
+# A bare PEM header in prose has no body, and the `+` in the private-key rule
+# is what stops it matching. With `*` it would match, append a marker, and
+# append another on every run after that.
+fresh
+line "the header is written $PEMHDR in docs" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/hdr.jsonl"
+run --apply >/dev/null
+check "a PEM header with no body after it is left alone" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/hdr.jsonl" && echo same || echo changed)" "same"
+check "...and a file with nothing to do is not counted as scrubbed" \
+      "$(logline | grep -o 'scrubbed=[0-9]*')" "scrubbed=0"
+
+fresh
+line "env dump\\nGH_TOKEN=$SHAPELESS\\nand a token $ANT" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+cp "$ROOT/proj/s.jsonl" "$T/once.jsonl"
+forget_record
+run --apply >/dev/null
+check "a second run is a byte-for-byte no-op (idempotence)" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/once.jsonl" && echo same || echo changed)" "same"
+check "...and reports nothing left to scrub" \
+      "$(read_and_replaced)" "scanned=1 replacements=0"
+
+# A quoted marker must not match again: `\"<REDACTED:by-name>\"` read as a
+# value would be counted on every nightly run, and `'<REDACTED:by-name>'` read
+# as a BARE value (a quote can open one) would lose its quotes.
+fresh
+{
+  line "env\\nOIDC_CLIENT_SECRET=\\\"$SPACED\\\"\\nend"
+  line "export SMTP_PASSWORD='$SPACED' && make"
+} > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+cp "$ROOT/proj/s.jsonl" "$T/once-quoted.jsonl"
+forget_record
+run --apply >/dev/null
+check "a second run over quoted values is a byte-for-byte no-op" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/once-quoted.jsonl" && echo same || echo changed)" "same"
+check "...and counts no quoted marker again" \
+      "$(read_and_replaced)" "scanned=1 replacements=0"
+
+echo
+echo "=== it never prints a matched value ==="
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\ntoken $GHO and $ANT and $NTN" > "$ROOT/proj/s.jsonl"
+OUT="$(run --apply)"
+leaked=0
+for cred in "$GHO" "$ANT" "$NTN" "$SHAPELESS"; do
+    grep -qF "$cred" <<< "$OUT" && leaked=$((leaked+1))
+done
+check "no fixture credential appears in stdout or stderr" "$leaked" "0"
+check "...while the run really did replace them" \
+      "$(logline | grep -o 'replacements=[0-9]*')" "replacements=4"
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\ntoken $GHO and $ANT" > "$ROOT/proj/s.jsonl"
+OUT="$(run --dry-run)"
+leaked=0
+for cred in "$GHO" "$ANT" "$SHAPELESS"; do
+    grep -qF "$cred" <<< "$OUT" && leaked=$((leaked+1))
+done
+check "...nor in the DRY RUN, which prints a line per file" "$leaked" "0"
+
+echo
+echo "=== discretion: refuse, roll back, skip ==="
+
+# A line that is not JSON to begin with cannot be made worse by scrubbing, but
+# the file must still be refused rather than rewritten: the tool's promise is
+# that what it writes parses, and it cannot keep that promise here.
+fresh
+printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/bad.jsonl"
+OUT="$(run --apply)"; RC_REFUSE=$?
+check "a file whose result would not parse is REFUSED" \
+      "$(grep -c 'REFUSED' <<< "$OUT")" "1"
+check "...and is left exactly as it was" \
+      "$(cmp -s "$ROOT/proj/s.jsonl" "$T/bad.jsonl" && echo same || echo changed)" "same"
+check "...and the run exits 1" "$RC_REFUSE" "1"
+
+# Rule 3, through the one documented seam. The hook appends to the file between
+# the read and the re-stat, which is precisely the live-session race.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/live.jsonl"
+# shellcheck disable=SC2016  # the hook body is expanded by the subject, not here:
+# $SCRUB_TRANSCRIPT_FILE is set per file in the environment it runs the hook with.
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='printf "\n" >> "$SCRUB_TRANSCRIPT_FILE"' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_SKIP=$?
+check "a file that changed under us is SKIPPED, not rewritten from a stale read" \
+      "$(grep -c 'SKIP (changed while reading' <<< "$OUT")" "1"
+check "...and the credential is still there for the next run to catch" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "1"
+check "...and a skip is NOT a failure" "$RC_SKIP" "0"
+check "...and it is counted as a skip" \
+      "$(logline | grep -o 'skipped=[0-9]*')" "skipped=1"
+
+# A live session's half-written last line does not parse. Read with one, then
+# changed under us: a skip, never a refusal, which would fail the unit.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+printf '{"type":"user","message":' >> "$ROOT/proj/s.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='printf "{}}\n" >> "$SCRUB_TRANSCRIPT_FILE"' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_HALF=$?
+check "a file read with a half-written last line, then changed under us, is a skip, not a refusal" \
+      "$(grep -c 'SKIP (changed while reading' <<< "$OUT"):$(grep -c 'REFUSED' <<< "$OUT"):$RC_HALF" "1:0:0"
+
+# The backup takes as long as a read. An append landing during it would be
+# truncated away by the rewrite, so the file is checked once more, after it.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file and point
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='if [ "$SCRUB_TRANSCRIPT_HOOK_POINT" = after-backup ]; then printf "appended while backing up\n" >> "$SCRUB_TRANSCRIPT_FILE"; fi' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_BACKUP=$?
+check "a file that changed while it was backed up is SKIPPED, and what was appended is kept" \
+      "$(grep -c 'SKIP (changed while it was backed up' <<< "$OUT"):$(grep -c 'appended while backing up' "$ROOT/proj/s.jsonl"):$RC_BACKUP:$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "1:1:0:0"
+
+# A session appends a whole record after the copy has landed, while the rewrite
+# is being read back. The record is whole and the rewrite is good: rolling back
+# would lose the record and put the credential back.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file and point
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='if [ "$SCRUB_TRANSCRIPT_HOOK_POINT" = after-copy ]; then printf "{\"appended\":\"after the copy\"}\n" >> "$SCRUB_TRANSCRIPT_FILE"; fi' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_AFTER_COPY=$?
+check "a record appended after the copy landed is kept, the rewrite stands, and nothing is rolled back" \
+      "$(grep -c 'after the copy' "$ROOT/proj/s.jsonl"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -c 'ROLLED BACK' <<< "$OUT"):$RC_AFTER_COPY:$(json_ok "$ROOT/proj/s.jsonl")" \
+      "1:0:0:0:ok"
+check "...and no backup is left beside it" "$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "0"
+OUT="$(run --apply --json)"
+check "...and the next run reads the file again, since it grew after it was recorded" \
+      "$(summary scanned unchanged <<< "$OUT")" "1:0"
+
+# A backup that appears beside a file after the run has looked for one is
+# another run's, and is not written over either.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file and point
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='if [ "$SCRUB_TRANSCRIPT_HOOK_POINT" = after-read ]; then printf "another run took this\n" > "$SCRUB_TRANSCRIPT_FILE.prescrub"; fi' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_LATE_BACKUP=$?
+check "a backup that appears while a file is being staged is not written over, and the file is refused" \
+      "$(cat "$ROOT/proj/s.jsonl.prescrub" 2>&1):$(grep -c '^REFUSED .*a backup is already beside it' <<< "$OUT"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$RC_LATE_BACKUP" \
+      "another run took this:1:1:1"
+
+# The copy over a file is checked by reading it back. One that did not land
+# whole is undone from the backup: the file is as it was before the run.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/before-rollback.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file and point
+OUT="$(SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='if [ "$SCRUB_TRANSCRIPT_HOOK_POINT" = after-copy ]; then printf "X" | dd of="$SCRUB_TRANSCRIPT_FILE" bs=1 count=1 conv=notrunc 2>/dev/null; fi' \
+       SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$SCRUB" --apply 2>&1)"; RC_ROLLED_BACK=$?
+check "a rewrite that did not land whole is rolled back: the file is as it was, the run exits 1, no backup is left" \
+      "$(grep -c '^ROLLED BACK ' <<< "$OUT"):$(cmp -s "$ROOT/proj/s.jsonl" "$T/before-rollback.jsonl" && echo same || echo changed):$RC_ROLLED_BACK:$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" \
+      "1:same:1:0"
+
+# The scrubbed form is staged in the state dir. A state dir that cannot take it
+# (full, unwritable) is a refusal and a failed run: as a skip, the credential
+# would stay on disk night after night with the unit green.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+: > "$STATE/lock"
+chmod 500 "$STATE"
+OUT="$(run --apply)"; RC_STAGE=$?
+chmod 700 "$STATE"
+check "a scrubbed form the state dir cannot take is REFUSED, the run exits 1, and the credential is left for the next run" \
+      "$(grep -c 'could not be staged in the state dir' <<< "$OUT"):$RC_STAGE:$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "1:1:1"
+
+# One run at a time: a second, started while the first holds the lock, would
+# take the first one's backups and staged files for an interrupted run's.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+RC_LOCKED="$("$PY" -c 'import fcntl, os, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print(subprocess.run(sys.argv[2:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode)' \
+    "$STATE/lock" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply)"
+check "a run started while another holds the lock exits 2, touching nothing" \
+      "$RC_LOCKED:$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "2:1"
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "the next run does catch it (idempotence is what makes a skip cheap)" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "0"
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+OUT="$(SCRUB_SELF_TRANSCRIPT="proj" SCRUB_TRANSCRIPT_ROOTS="$ROOT" \
+       SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply 2>&1)"
+check "SCRUB_SELF_TRANSCRIPT excludes a matching path outright" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "1"
+
+echo
+echo "=== hygiene: a backup is a second copy of the same secrets ==="
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "no .prescrub survives a successful run" \
+      "$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "0"
+check "...nor the staged scrubbed form, in the state dir" \
+      "$(find "$STATE" -name 'scrubbing-*' | wc -l | tr -d ' ')" "0"
+
+# Killed between the verify and the shred: the transcript is its finished
+# scrubbed form, and the backup only a second copy of the credentials.
+fresh
+line "an interrupted run left this\\nGH_TOKEN=<REDACTED:by-name>" > "$ROOT/proj/s.jsonl"
+line "an interrupted run left this\\nGH_TOKEN=$SHAPELESS" > "$ROOT/proj/s.jsonl.prescrub"
+OUT="$(run --apply)"
+check "a leftover backup beside its finished rewrite is swept by --apply" \
+      "$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "0"
+check "...and the sweep says so" "$(grep -c 'shredded leftover backup' <<< "$OUT")" "1"
+
+# Killed mid-copy: the transcript is a beginning of its scrubbed form, and the
+# backup the only whole copy. Shredding it would lose the rest.
+fresh
+{ line "the first record\\nGH_TOKEN=$SHAPELESS"; line "the second record"; } > "$ROOT/proj/s.jsonl.prescrub"
+line "the first record\\nGH_TOKEN=<REDACTED:by-name>" > "$ROOT/proj/s.jsonl"
+OUT="$(run --apply)"
+check "a transcript an interrupted rewrite left part-written is restored from its backup, then scrubbed" \
+      "$(grep -c 'restored .* from the backup an interrupted rewrite left' <<< "$OUT"):$(grep -c 'the second record' "$ROOT/proj/s.jsonl"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "1:1:0:0"
+
+# Neither finished, untouched nor part-written: the backup may be the only copy
+# of something, so it is kept and the run fails, for a person to compare.
+fresh
+line "nothing to do here" > "$ROOT/proj/s.jsonl"
+line "an interrupted run left this\\nGH_TOKEN=$SHAPELESS" > "$ROOT/proj/s.jsonl.prescrub"
+OUT="$(run --apply)"; RC_KEPT=$?
+check "a leftover backup beside a transcript it does not explain is kept, and the run exits 1" \
+      "$(grep -c 'LEFTOVER BACKUP KEPT' <<< "$OUT"):$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' '):$RC_KEPT" "1:1:1"
+
+# The same, with something to scrub in the transcript. The kept backup's place
+# is where a new backup would go: taken, the kept one is overwritten and then
+# shredded, in the run that said it was kept.
+fresh
+line "appended since\\nGH_TOKEN=$SHAPELESS" > "$ROOT/proj/s.jsonl"
+line "an interrupted run left this\\nLINEAR_API_KEY=$SHAPELESS" > "$ROOT/proj/s.jsonl.prescrub"
+KEPT_BACKUP_BEFORE="$(sha256sum < "$ROOT/proj/s.jsonl.prescrub")"
+OUT="$(run --apply)"; RC_KEPT_WITH_A_MATCH=$?
+check "a kept backup is never overwritten: the transcript beside it is refused with its credential, and the run exits 1" \
+      "$(sha256sum < "$ROOT/proj/s.jsonl.prescrub" 2>&1):$(grep -c '^REFUSED .*a backup is already beside it' <<< "$OUT"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$RC_KEPT_WITH_A_MATCH" \
+      "$KEPT_BACKUP_BEFORE:1:1:1"
+
+fresh
+line "nothing to do here" > "$ROOT/proj/s.jsonl"
+line "left behind\\nGH_TOKEN=$SHAPELESS" > "$ROOT/proj/s.jsonl.prescrub"
+OUT="$(run --dry-run)"
+check "a dry run REPORTS a leftover backup" \
+      "$(grep -c 'LEFTOVER BACKUP' <<< "$OUT")" "1"
+check "...and does not remove it, because a dry run writes nothing" \
+      "$(find "$ROOT" -name '*.prescrub' | wc -l | tr -d ' ')" "1"
+
+echo
+echo "=== incremental: only what changed is read ==="
+
+# Three clean transcripts, read once and recorded, then made unreadable: a run
+# that opened any of them again would print SKIP (unreadable).
+fresh
+for n in 1 2 3; do line "nothing to see, transcript $n" > "$ROOT/proj/c$n.jsonl"; done
+run --apply >/dev/null
+chmod 000 "$ROOT"/proj/c*.jsonl
+OUT="$(run --apply --json)"
+chmod 600 "$ROOT"/proj/c*.jsonl
+check "a second run with nothing changed opens no transcript" \
+      "$(grep -c 'SKIP (unreadable)' <<< "$OUT"):$(summary scanned unchanged <<< "$OUT")" "0:0:3"
+
+# Any change to the scrubber reads everything again. A copy of the package with
+# one rule widened stands in for a new rule: keyed on anything less, the
+# widened rule would never reach a transcript already recorded clean.
+mkdir -p "$T/changed-rule/bin" || fatal "could not make the changed-rule copy"
+cp -R "$PACKAGE_SOURCE" "$T/changed-rule/src" || fatal "could not copy the package"
+cp "$REPO/bin/scrub-transcript-secrets" "$T/changed-rule/bin/" || fatal "could not copy the launcher"
+"$PY" - "$T/changed-rule/src/secret_redaction/rules.py" <<'PY' || fatal "could not change the rule in the copy"
+import sys
+source = open(sys.argv[1]).read()
+rule = 'rb"gh[pousr]_[A-Za-z0-9]{30,}"'
+assert source.count(rule) == 1
+open(sys.argv[1], "w").write(source.replace(rule, 'rb"gh[pousr]_[A-Za-z0-9]{29,}"'))
+PY
+OUT="$(SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+       "$T/changed-rule/bin/scrub-transcript-secrets" --apply --json 2>&1)"
+check "a changed rule reads every transcript again, and says why" \
+      "$(summary scanned unchanged <<< "$OUT"):$(grep -c 'the scrubber changed since the record' <<< "$OUT")" "3:0:1"
+
+# Recorded again under the real scrubber, then one transcript goes on growing,
+# as a live session's does.
+run --apply >/dev/null
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" >> "$ROOT/proj/c2.jsonl"
+OUT="$(run --apply --json)"
+check "a transcript that grew since its record is read again, alone, and scrubbed" \
+      "$(summary scanned unchanged scrubbed <<< "$OUT"):$(grep -cF "$SHAPELESS" "$ROOT/proj/c2.jsonl")" "1:2:1:0"
+
+# The rewritten file is recorded at its new stat, not at the one it was read
+# at. At the old one, every file scrubbed would be read again on every run.
+chmod 000 "$ROOT"/proj/c*.jsonl
+OUT="$(run --apply --json)"
+chmod 600 "$ROOT"/proj/c*.jsonl
+check "a transcript just scrubbed is recorded as rewritten: the next run opens nothing" \
+      "$(grep -c 'SKIP (unreadable)' <<< "$OUT"):$(summary scanned unchanged <<< "$OUT")" "0:0:3"
+
+# A dry run records what it read clean, and nothing it would have scrubbed.
+fresh
+line "nothing to see" > "$ROOT/proj/c.jsonl"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --dry-run >/dev/null
+chmod 000 "$ROOT/proj/c.jsonl"
+OUT="$(run --apply --json)"
+chmod 600 "$ROOT/proj/c.jsonl"
+check "a dry run records the clean transcript, not the one it would scrub: the apply after it opens and scrubs only that one" \
+      "$(grep -c 'SKIP (unreadable)' <<< "$OUT"):$(summary scanned unchanged scrubbed <<< "$OUT"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "0:1:1:1:0"
+
+fresh
+printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+OUT="$(run --apply)"
+check "a refused transcript is not recorded: the next run refuses it again" \
+      "$(grep -c 'REFUSED' <<< "$OUT")" "1"
+
+# A run killed part-way (the unit's time limit, its memory ceiling) keeps what it
+# read: the record is saved every 200 files read. The hook kills the run at the
+# 251st file, the only one with something to scrub.
+fresh
+for n in $(seq -w 1 250); do line "nothing to see, transcript $n" > "$ROOT/proj/c$n.jsonl"; done
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/zz.jsonl"
+# shellcheck disable=SC2016  # $PPID is the subject, as its hook's sh sees it
+SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='kill -KILL $PPID' SCRUB_TRANSCRIPT_ROOTS="$ROOT" \
+    SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1; RC_KILLED=$?
+OUT="$(run --apply --json)"
+check "a run killed part-way keeps the record of the first 200 files it read" \
+      "$RC_KILLED:$(summary unchanged scanned scrubbed <<< "$OUT")" "137:200:51:1"
+
+# A run over some roots keeps the record of the others, which it did not read.
+fresh
+rm -rf "$T/other" && mkdir -p "$T/other/proj"
+line "nothing to see" > "$ROOT/proj/c.jsonl"
+line "nothing to see either" > "$T/other/proj/o.jsonl"
+SCRUB_TRANSCRIPT_ROOTS="$ROOT:$T/other" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+run --apply >/dev/null
+chmod 000 "$T/other/proj/o.jsonl"
+OUT="$(SCRUB_TRANSCRIPT_ROOTS="$ROOT:$T/other" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply --json 2>&1)"
+chmod 600 "$T/other/proj/o.jsonl"
+check "a run over one root keeps the record of another: the next run over both opens neither" \
+      "$(grep -c 'SKIP (unreadable)' <<< "$OUT"):$(summary unchanged <<< "$OUT")" "0:2"
+rm -rf "$T/other"
+
+# Kept only while the file exists, or the record would grow with every
+# directory ever removed.
+fresh
+mkdir -p "$T/other/proj"
+line "nothing to see" > "$ROOT/proj/c.jsonl"
+line "gone soon" > "$T/other/proj/gone.jsonl"
+SCRUB_TRANSCRIPT_ROOTS="$ROOT:$T/other" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+grep -q 'gone.jsonl' "$STATE/seen.json" || fatal "the other root's file was never recorded, so the row has no premise"
+rm "$T/other/proj/gone.jsonl"
+run --apply >/dev/null
+check "a recorded file outside this run's roots that is gone is dropped from the record" \
+      "$(grep -c 'gone.jsonl' "$STATE/seen.json")" "0"
+rm -rf "$T/other"
+
+# Size and mtime can be carried over by a copy (cp -p, a restore). A file put
+# in a recorded one's place has a new inode, and is read.
+fresh
+line "env\\nGX_TOKEX=$SHAPELESS\\nend" > "$ROOT/proj/c.jsonl"
+run --apply >/dev/null
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$T/same-size.jsonl"
+touch -r "$ROOT/proj/c.jsonl" "$T/same-size.jsonl"
+[[ "$(stat -c %s "$T/same-size.jsonl")" == "$(stat -c %s "$ROOT/proj/c.jsonl")" ]] \
+    || fatal "the replacement is not the same size, so the row has no premise"
+mv "$T/same-size.jsonl" "$ROOT/proj/c.jsonl"
+run --apply >/dev/null
+check "a transcript replaced by a copy with the same size and mtime is read, and scrubbed" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/c.jsonl")" "0"
+
+fresh
+line "nothing here" > "$ROOT/proj/c.jsonl"
+run --apply >/dev/null
+printf 'not json' > "$STATE/seen.json"
+OUT="$(run --apply --json)"; RC_RECORD=$?
+check "an unreadable record is said so, every transcript is read again, and the run passes" \
+      "$(grep -c 'record unreadable' <<< "$OUT"):$(summary scanned <<< "$OUT"):$RC_RECORD" "1:1:0"
+
+# What a killed run left in the state directory is removed once it is stale: a
+# staged scrubbed form, and a record that was being saved. A fresh one may be a
+# run's that is still going.
+fresh
+touch -d '2 hours ago' "$STATE/scrubbing-killed" "$STATE/seen.json.killed"
+touch "$STATE/scrubbing-fresh" "$STATE/seen.json.fresh"
+run --apply >/dev/null
+check "a stale staged file and a stale record being saved are removed, and fresh ones are left" \
+      "$(cd "$STATE" && printf '%s\n' scrubbing-* seen.json.* | paste -sd ' ' -)" "scrubbing-fresh seen.json.fresh"
+
+# The state directory holds the path of every file read, and the staged forms:
+# a run creates it for its owner alone, whatever the umask.
+NEW_STATE="$T/new-state"
+(umask 022; SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$NEW_STATE" "$SCRUB" --dry-run >/dev/null 2>&1)
+check "a state directory the run creates is its owner's alone" "$(stat -c %a "$NEW_STATE" 2>&1)" "700"
+
+# A backup is a second copy of the same credentials: it is its owner's alone
+# from the moment it exists, whatever the mode of the file beside it.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+chmod 644 "$ROOT/proj/s.jsonl"
+# shellcheck disable=SC2016  # expanded by the subject's sh, per file and point
+BACKUP_MODE_FILE="$T/backup-mode" \
+    SCRUB_TRANSCRIPT_PRE_WRITE_HOOK='if [ "$SCRUB_TRANSCRIPT_HOOK_POINT" = after-backup ]; then stat -c %a "$SCRUB_TRANSCRIPT_FILE.prescrub" > "$BACKUP_MODE_FILE"; fi' \
+    SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "a backup is readable by its owner alone while it exists, and the file keeps its own mode" \
+      "$(cat "$T/backup-mode" 2>&1):$(stat -c %a "$ROOT/proj/s.jsonl")" "600:644"
+
+# A live session's last line may have no newline yet. A block reader that
+# dropped it would verify against the same short stream, pass, and lose it.
+fresh
+printf '{"type":"user","message":{"role":"user","content":"env\\nGH_TOKEN=%s\\nthe last words"}}' \
+    "$SHAPELESS" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a credential on a last line with no newline is scrubbed, and the line kept" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -c 'the last words' "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:1:ok"
+
+# A line longer than a block (2 MiB of tool output, against 1 MiB blocks) is
+# read whole. Cut in two, each half would fail to parse and the file be refused.
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" "$SHAPELESS" <<'PY' || fatal "could not write the long line"
+import json, sys
+LONG_LINE_BYTES = 2 * 1024 * 1024
+text = "x" * LONG_LINE_BYTES + "\nGH_TOKEN=" + sys.argv[2] + "\nend"
+open(sys.argv[1], "w").write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+PY
+run --apply >/dev/null
+check "a line longer than a block is read whole: its credential is scrubbed and it still parses" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:ok"
+
+# Read in blocks, never whole. Peak memory for a 64 MB transcript with one
+# credential in it, scanned, scrubbed and verified, against the same run over a
+# one-line transcript: what the interpreter itself costs differs by version, the
+# growth with the file's size is the rule. A reader that held the whole file
+# would grow by several times its size.
+peak_kb_of_apply() {
+    SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$PY" -c 'import resource, subprocess, sys
+subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)' "$SCRUB" --apply
+}
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/one.jsonl"
+ONE_LINE_PEAK_KB="$(peak_kb_of_apply)"
+fresh
+"$PY" - "$ROOT/proj/big.jsonl" "$SHAPELESS" <<'PY' || fatal "could not write the big transcript"
+import json, sys
+path, value = sys.argv[1], sys.argv[2]
+FILLER_LINES = 64 * 1024
+record = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+filler = record("x" * 1000)
+with open(path, "w") as fh:
+    for i in range(FILLER_LINES):
+        fh.write(filler)
+        if i == FILLER_LINES // 2:
+            fh.write(record("env\nGH_TOKEN=%s\nend" % value))
+PY
+BIG_BYTES="$(stat -c %s "$ROOT/proj/big.jsonl")"
+BIG_PEAK_KB="$(peak_kb_of_apply)"
+if [[ "$ONE_LINE_PEAK_KB" =~ ^[0-9]+$ && "$BIG_PEAK_KB" =~ ^[0-9]+$ ]]; then
+    growth_under_a_quarter="$(( (BIG_PEAK_KB - ONE_LINE_PEAK_KB) * 1024 < BIG_BYTES / 4 ))"
+else
+    growth_under_a_quarter="no measurement: $ONE_LINE_PEAK_KB, $BIG_PEAK_KB"
+fi
+check "a 64 MB transcript is scanned, scrubbed and verified in under a quarter of its size more memory than one line" \
+      "$growth_under_a_quarter:$(grep -cF "$SHAPELESS" "$ROOT/proj/big.jsonl")" "1:0"
+
+# A long run of capitals with no name in it must cost time in proportion to its
+# length: base64 of zero bytes is all `A`, and a hex dump may be in capitals.
+# Read with a pattern that tries a name at every capital, 300,000 of them take
+# many minutes, and a nightly run would stop at the same file every night.
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" <<'PY' || fatal "could not write the run of capitals"
+import json, sys
+LONG_RUN_CHARS = 300_000
+HEX_WORDS = 2_000
+text = "A" * LONG_RUN_CHARS + " 0123456789ABCDEF" * HEX_WORDS + "0123456789ABCDEF" * HEX_WORDS
+open(sys.argv[1], "w").write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+PY
+LONG_RUN_TIMEOUT_SECONDS=30
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --dry-run >/dev/null 2>&1
+check "a long run of capitals with no name in it is read in seconds, not minutes" "$?" "0"
+
+echo
+echo "=== contract: exit codes, the audit line, root discovery ==="
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+BEFORE="$(manifest)"
+OUT="$(run --dry-run)"; RC_DRY=$?
+check "a dry run changes nothing under the roots" \
+      "$([[ "$BEFORE" == "$(manifest)" ]] && echo same || echo changed)" "same"
+check "...exits 0" "$RC_DRY" "0"
+check "...and says what it would do" "$(grep -c 'would scrub' <<< "$OUT")" "1"
+check "...and logs mode=dry, not mode=apply" \
+      "$(logline | grep -o 'mode=[a-z]*')" "mode=dry"
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "an apply logs mode=apply" "$(logline | grep -o 'mode=[a-z]*')" "mode=apply"
+check "...and the audit line carries every counter" \
+      "$(logline | grep -oE '(roots|scanned|unchanged|settling|scrubbed|replacements|skipped|refused|shred_failed)=' | wc -l | tr -d ' ')" "9"
+
+fresh
+line "nothing here" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null; RC_CLEAN=$?
+check "a clean sweep exits 0" "$RC_CLEAN" "0"
+
+SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --root "$T/does-not-exist" >/dev/null 2>&1
+check "no usable root is COULD NOT RUN (2), never a clean sweep of nothing" "$?" "2"
+
+SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --apply --dry-run >/dev/null 2>&1
+check "--apply with --dry-run is a usage error (2)" "$?" "2"
+
+mkdir -p "$T/emptybin"
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+# The interpreter is named here: with PATH emptied the launcher could not find it.
+PATH="$T/emptybin" SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$PY" -I -S "$SCRUB" --apply >/dev/null 2>&1
+check "a missing shred refuses to write at all (2)" "$?" "2"
+check "...having touched nothing" "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "1"
+
+# Two roots, one of them nested inside the other. The nested one must be
+# dropped: scanning a file twice in one run makes the second pass see the mtime
+# the first pass just set, and report a live-session skip that never happened.
+fresh
+mkdir -p "$T/other/proj"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+line "env\\nLINEAR_API_KEY=$SHAPELESS\\nend" > "$T/other/proj/s.jsonl"
+SCRUB_TRANSCRIPT_ROOTS="$ROOT:$T/other" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --apply >/dev/null 2>&1
+check "two roots are both swept" \
+      "$(( $(grep -c 'REDACTED:by-name' "$ROOT/proj/s.jsonl") + \
+           $(grep -c 'REDACTED:by-name' "$T/other/proj/s.jsonl") ))" "2"
+check "...and the audit line counts them" "$(logline | grep -o 'roots=[0-9]*')" "roots=2"
+
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+SCRUB_TRANSCRIPT_ROOTS="$ROOT:$ROOT/proj" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --apply >/dev/null 2>&1
+check "a root nested in another is dropped, not scanned twice" \
+      "$(logline | grep -o 'roots=[0-9]*')" "roots=1"
+check "...and nothing is reported as a phantom skip" \
+      "$(logline | grep -o 'skipped=[0-9]*')" "skipped=0"
+
+# A run must look at everything it was asked to, or say what it did not.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+OUT="$(SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --root "$ROOT" --root "$T/no-such-root" --apply 2>&1)"; RC_MISSING_ROOT=$?
+check "a named root that does not exist is COULD NOT RUN (2), named, with the other root untouched" \
+      "$RC_MISSING_ROOT:$(grep -c 'no-such-root' <<<"$OUT"):$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl")" "2:1:1"
+SCRUB_TRANSCRIPT_ROOTS="$ROOT:$T/no-such-root" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "...and so is one named in the environment" "$?" "2"
+
+fresh
+mkdir -p "$ROOT/proj/locked"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/locked/s.jsonl"
+chmod 000 "$ROOT/proj/locked"
+OUT="$(run --apply --json)"
+chmod 755 "$ROOT/proj/locked"
+check "a directory under a transcript root that cannot be listed is a SKIP, said and counted" \
+      "$(grep -c '^SKIP (unreadable directory) ' <<<"$OUT"):$(summary skipped <<<"$OUT")" "1:1"
+
+# A link named like a transcript, to a file outside the root: followed, it would
+# rewrite a file nobody named.
+fresh
+rm -rf "$T/outside"; mkdir -p "$T/outside/dir"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$T/outside/target.jsonl"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$T/outside/dir/inner.jsonl"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/own.jsonl"
+ln -s "$T/outside/target.jsonl" "$ROOT/proj/link.jsonl"
+ln -s "$T/outside/dir" "$ROOT/proj/linkdir"
+run --apply >/dev/null
+check "a transcript root's own transcript is scrubbed" "$(grep -cF "$SHAPELESS" "$ROOT/proj/own.jsonl")" "0"
+check "...a link under it to a transcript outside it is not followed" \
+      "$(grep -cF "$SHAPELESS" "$T/outside/target.jsonl")" "1"
+check "...nor one to a directory" "$(grep -cF "$SHAPELESS" "$T/outside/dir/inner.jsonl")" "1"
+
+echo
+echo "=== more places: prompt history, pastes, checkpoints and jobs ==="
+
+# Text roots: every regular file under them, read as text, with no JSON check
+# unless the file is a .jsonl.
+TX="$T/text"
+fresh_text() {
+    rm -rf "$TX" "$STATE"
+    mkdir -p "$TX" "$STATE"
+}
+run_text() {
+    SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" "$@" 2>&1
+}
+same_or_differs() { cmp -s "$1" "$2" && echo same || echo differs; }
+
+fresh_text
+printf 'export PATH=/usr/bin\nGH_TOKEN=%s\nexport EDITOR=vi\n' "$SHAPELESS" > "$TX/env.sh"
+printf 'export PATH=/usr/bin\nGH_TOKEN=<REDACTED:by-name>\nexport EDITOR=vi\n' > "$T/env.expected"
+run_text --apply >/dev/null
+check "a credential in a plain text file under a text root is replaced" \
+      "$(grep -c 'REDACTED:by-name' "$TX/env.sh")" "1"
+check "...and every other byte of it is kept" "$(same_or_differs "$TX/env.sh" "$T/env.expected")" "same"
+
+# In a text file the quotes are real ones, and kept, so the file still parses
+# as the shell or .env file it was. The JSON form, `NAME=\"…\"`, is in text
+# files too: a string literal in source, or a JSON file.
+# Each line pins one form: double, single, a _PAT name, text glued to the
+# closing quote, a single-quoted value opening with what would elsewhere be a
+# placeholder, an escaped quote inside double quotes, and the shell's '\''.
+SHELL_QUOTE_IDIOM="'\\''"
+fresh_text
+{
+  printf 'export PATH=/usr/bin\n'
+  printf 'OIDC_CLIENT_SECRET="%s"\n' "$SPACED"
+  printf 'DB_PASSWORD='\''%s'\'' # set\n' "$SPACED"
+  printf 'NOTION_PAT="%s"\n' "$SPACED"
+  printf 'SMTP_PASSWORD="%s"glued%s # set\n' "$SHAPELESS" "$SHAPELESS"
+  printf 'MAIL_PASSWORD='\''%%abcdefgh1'\''\n'
+  printf 'QUOTE_PASSWORD="abc\\"def %s"\n' "$SPACED"
+  printf 'IDIOM_TOKEN=%s\n' "'it${SHELL_QUOTE_IDIOM}s $SPACED'"
+  printf 'FIRST_TOKEN="%s" MODE="kept as it is"\n' "$SHAPELESS"
+  printf 'NEXT_TOKEN='\''abcdefghij'\'''\''next one'\'' tail\n'
+} > "$TX/settings.env"
+{
+  printf 'export PATH=/usr/bin\n'
+  printf 'OIDC_CLIENT_SECRET="<REDACTED:by-name>"\n'
+  printf 'DB_PASSWORD='\''<REDACTED:by-name>'\'' # set\n'
+  printf 'NOTION_PAT="<REDACTED:by-name>"\n'
+  printf 'SMTP_PASSWORD="<REDACTED:by-name>" # set\n'
+  printf 'MAIL_PASSWORD='\''<REDACTED:by-name>'\''\n'
+  printf 'QUOTE_PASSWORD="<REDACTED:by-name>"\n'
+  printf 'IDIOM_TOKEN='\''<REDACTED:by-name>'\''\n'
+  printf 'FIRST_TOKEN="<REDACTED:by-name>" MODE="kept as it is"\n'
+  printf 'NEXT_TOKEN='\''<REDACTED:by-name>'\'''\''next one'\'' tail\n'
+} > "$T/settings.expected"
+printf 'cmd = "export GH_TOKEN=\\"%s\\" && run"\n' "$SHAPELESS" > "$TX/deploy.py"
+printf 'cmd = "export GH_TOKEN=\\"<REDACTED:by-name>\\" && run"\n' > "$T/deploy.expected"
+run_text --apply >/dev/null
+check "in a text file, a double- or single-quoted value is replaced whole, its quotes kept" \
+      "$(same_or_differs "$TX/settings.env" "$T/settings.expected")" "same"
+check "...and so is one in escaped quotes, in a string literal" \
+      "$(same_or_differs "$TX/deploy.py" "$T/deploy.expected")" "same"
+
+# A quoted value never opens with whitespace or a quote: what follows a
+# closing quote there is code. Read as values, these were rewritten into a
+# syntax error, and a text root has no parse check to refuse it. (Code after a
+# quote that opens with a separator, `".value."`, is guarded only where files
+# are written back: see the checkpoint rows under discovery.)
+fresh_text
+{
+  printf "cmd = 'export GH_TOKEN=' + token + ' && run'\n"
+  printf 'env = "GITHUB_TOKEN=" + token + " more"\n'
+  # shellcheck disable=SC2016  # the literal $GH_TOKEN is the fixture.
+  printf '%s\n' "echo 'GH_TOKEN='\"\$GH_TOKEN\"' >> out.log'"
+} > "$TX/concat.py"
+cp "$TX/concat.py" "$T/concat.expected"
+run_text --apply >/dev/null
+check "string concatenation after a credential's name is code, not a quoted value" \
+      "$(same_or_differs "$TX/concat.py" "$T/concat.expected")" "same"
+
+# A PEM key in a text file is many real lines. The JSON form of the rule reads
+# an escaped one inside a string, and never matches this.
+fresh_text
+printf 'key follows:\n%s\n%s\n%s\n%s\ndone\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" > "$TX/id_test"
+run_text --apply >/dev/null
+check "a private key in plain text, across real lines, is replaced" \
+      "$(grep -c 'REDACTED:private-key' "$TX/id_test")" "1"
+check "...its body is gone" "$(grep -cF -- "$PEMB64" "$TX/id_test")" "0"
+check "...and the lines around it are kept, its two markers among them" \
+      "$(grep -c -e '^key follows:$' -e '^done$' -e "^$PEMHDR\$" -e "^$PEMFTR\$" "$TX/id_test")" "4"
+SCRUBBED_KEY_FILE="$(sha256sum < "$TX/id_test")"
+rm -rf "$STATE"; mkdir -p "$STATE"
+run_text --apply >/dev/null
+check "a scrubbed key is a fixed point of the next full read" \
+      "$(sha256sum < "$TX/id_test")" "$SCRUBBED_KEY_FILE"
+
+# A key in a YAML block scalar: indented, with trailing spaces after its
+# header. The marker keeps the body's indentation, or the block would end.
+fresh_text
+printf 'tls:\n  key: |\n    %s  \n    %s\n    %s\n    %s\n  other: x\n' \
+    "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" > "$TX/values.yaml"
+run_text --apply >/dev/null
+check "an indented key, its header followed by spaces, is replaced" \
+      "$(grep -cF -- "$PEMB64" "$TX/values.yaml")" "0"
+check "...its marker indented as the body was, the lines around it kept" \
+      "$(grep -c -e '^    <REDACTED:private-key>$' -e '^  other: x$' -e "^    $PEMFTR\$" "$TX/values.yaml")" "3"
+
+# A key as a file-reading tool prints it into a spilled output: a line number
+# in front of every line.
+fresh_text
+printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" > "$TX/numbered.txt"
+run_text --apply >/dev/null
+check "a private key in plain text with a line number on every line loses its body" \
+      "$(grep -cF -- "$PEMB64" "$TX/numbered.txt"):$(grep -c 'REDACTED:private-key' "$TX/numbered.txt")" "0:1"
+
+fresh_text
+printf "grep -E '^SERVICE_PASSWORD=[^-a-z0-9]' .env\nAPI_TOKEN={{secrets.API_TOKEN}}\nCI_SECRET=(lookup_the_value)\nGH_TOKEN=%s\n" \
+    "$SHAPELESS" > "$TX/deploy.sh"
+run_text --apply >/dev/null
+check "in a text root not in use, bracket-opened values are replaced like any other" \
+      "$(grep -c -e "=\[^-a-z0-9\]" -e '={{secrets' -e '=(lookup' "$TX/deploy.sh"):$(grep -cF "$SHAPELESS" "$TX/deploy.sh")" "0:0"
+
+# A rewritten file gets the rewrite's mtime. Put back, a rewrite that keeps the
+# file's length would leave size, mtime and inode all as they were, and a
+# size-and-mtime check (rsync, an editor) would not see it.
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/old.txt"
+touch -d '2020-01-02 03:04:05' "$TX/old.txt"
+MTIME_BEFORE="$(stat -c %Y "$TX/old.txt")"
+run_text --apply >/dev/null
+check "a rewritten file's mtime is the rewrite's, not the one it had" \
+      "$(grep -cF "$SHAPELESS" "$TX/old.txt"):$(( $(stat -c %Y "$TX/old.txt") > MTIME_BEFORE ))" "0:1"
+
+# The sweep shreds a backup whose original is gone only where every backup is
+# this tool's own. A text root holds other people's files.
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/theirs.prescrub"
+run_text --apply >/dev/null
+check "a .prescrub in a text root with no original beside it is left alone" \
+      "$(grep -cF "$SHAPELESS" "$TX/theirs.prescrub")" "1"
+
+# A text root inside a transcript root is a different request, and is kept. A
+# file both list (a .jsonl in it) is read once.
+fresh
+rm -rf "$T/both"; mkdir -p "$T/both/fh"
+line "nothing here" > "$T/both/a.jsonl"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$T/both/fh/notes.txt"
+line "nothing here" > "$T/both/fh/x.jsonl"
+OUT="$(SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --root "$T/both" --text-root "$T/both/fh" --apply --json 2>&1)"
+check "a text root inside a transcript root is kept, and its files read" \
+      "$(grep -cF "$SHAPELESS" "$T/both/fh/notes.txt")" "0"
+check "...and a file both list is read once" "$(summary scanned <<<"$OUT")" "3"
+
+# Large tool output is spilled to projects/<proj>/<session>/tool-results/,
+# and the transcript keeps only a pointer to it.
+fresh
+mkdir -p "$ROOT/proj/sess/tool-results" "$ROOT/proj/memory"
+printf 'POSTGRES_PASSWORD=%s\n' "$SHAPELESS" > "$ROOT/proj/sess/tool-results/t1.txt"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$ROOT/proj/memory/note.md"
+run --apply >/dev/null
+check "a transcript root's spilled tool output (tool-results/) is scrubbed" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/sess/tool-results/t1.txt")" "0"
+check "...and no other file in it that is not a .jsonl is touched" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/memory/note.md")" "1"
+
+# The same key in a .py string literal, its newlines escaped: what the JSON
+# form of the rule exists for, and text mode must keep it.
+fresh_text
+printf 'KEY = "%s\\n%s\\n%s\\n"\n' "$PEMHDR" "$PEMB64" "$PEMFTR" > "$TX/fixture.py"
+run_text --apply >/dev/null
+check "a key with escaped newlines in a source file is replaced too" \
+      "$(grep -cF -- "$PEMB64" "$TX/fixture.py")" "0"
+
+# Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
+# the key's first line 76 bytes before the first cut, so its body falls in the
+# next block, where a rule that needs the whole key would match in neither.
+fresh_text
+"$PY" -c 'import sys; sys.stdout.write(("x" * 99 + "\n") * 10485)' > "$TX/long.log"
+printf '%s\n%s\n%s\n%s\nend\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" >> "$TX/long.log"
+run_text --apply >/dev/null
+check "a key that straddles the cut between two blocks is replaced whole" \
+      "$(grep -cF -- "$PEMB64" "$TX/long.log"):$(grep -c 'REDACTED:private-key' "$TX/long.log")" "0:1"
+
+# The block reader holds back a key's opening lines until its END arrives. A
+# header with no END is held to the end of the file, and must still be written.
+fresh_text
+printf 'GH_TOKEN=%s\nthe notes end on a header with no key:\n%s\n' "$SHAPELESS" "$PEMHDR" > "$TX/cut.txt"
+run_text --apply >/dev/null
+check "a key header with no key after it, last in a file, is kept when the file is rewritten" \
+      "$(grep -cF "$SHAPELESS" "$TX/cut.txt"):$(tail -n 1 "$TX/cut.txt")" "0:$PEMHDR"
+
+# Held once only: a header that opens a block is not held again, or a header
+# with no key after it would hold the rest of the file in memory.
+peak_kb_of_text_apply() {
+    SCRUB_TRANSCRIPT_STATE="$STATE" "$PY" -c 'import resource, subprocess, sys
+subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)' "$SCRUB" --text-root "$TX" --apply
+}
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/one.txt"
+ONE_TEXT_PEAK_KB="$(peak_kb_of_text_apply)"
+fresh_text
+"$PY" - "$TX/big.txt" "$SHAPELESS" "$PEMHDR" <<'PY' || fatal "could not write the big text file"
+import sys
+path, value, header = sys.argv[1:4]
+FILLER_LINES = 64 * 1024
+with open(path, "w") as fh:
+    fh.write(header + "\n")
+    for i in range(FILLER_LINES):
+        fh.write("x" * 1000 + "\n")
+        if i == FILLER_LINES // 2:
+            fh.write("GH_TOKEN=%s\n" % value)
+PY
+BIG_TEXT_BYTES="$(stat -c %s "$TX/big.txt")"
+BIG_TEXT_PEAK_KB="$(peak_kb_of_text_apply)"
+if [[ "$ONE_TEXT_PEAK_KB" =~ ^[0-9]+$ && "$BIG_TEXT_PEAK_KB" =~ ^[0-9]+$ ]]; then
+    text_growth_under_a_quarter="$(( (BIG_TEXT_PEAK_KB - ONE_TEXT_PEAK_KB) * 1024 < BIG_TEXT_BYTES / 4 ))"
+else
+    text_growth_under_a_quarter="no measurement: $ONE_TEXT_PEAK_KB, $BIG_TEXT_PEAK_KB"
+fi
+check "a 64 MB text file that opens on a key header and never closes it is still read in blocks" \
+      "$text_growth_under_a_quarter:$(grep -cF "$SHAPELESS" "$TX/big.txt")" "1:0"
+
+fresh_text
+printf 'PNG\0\0\0 GH_TOKEN=%s \0 end' "$SHAPELESS" > "$TX/blob.bin"
+BLOB_BEFORE="$(sha256sum < "$TX/blob.bin")"
+OUT="$(run_text --apply)"; RC_BLOB=$?
+check "a binary file with a match is REFUSED (1)" "$RC_BLOB" "1"
+check "...never rewritten" "$(sha256sum < "$TX/blob.bin")" "$BLOB_BEFORE"
+check "...and the refusal says why" "$(grep -c '^REFUSED .*blob.bin: a binary file' <<<"$OUT")" "1"
+
+# Blocks are about 1 MiB: here the NUL is in the first and the credential in
+# the second, so a binary test that looked at one block would rewrite it.
+fresh_text
+{ printf 'PNG\0header\n'
+  "$PY" -c 'import sys; sys.stdout.write(("y" * 99 + "\n") * 11000)'
+  printf 'GH_TOKEN=%s\n' "$SHAPELESS"; } > "$TX/big.bin"
+BIG_BIN_BEFORE="$(sha256sum < "$TX/big.bin")"
+run_text --apply >/dev/null; RC_BIG_BIN=$?
+check "a NUL in an earlier block still makes a file binary: REFUSED, never rewritten" \
+      "$RC_BIG_BIN:$(sha256sum < "$TX/big.bin")" "1:$BIG_BIN_BEFORE"
+
+fresh_text
+printf 'PNG\0\0\0 nothing to see \0 end' > "$TX/clean.bin"
+run_text --apply >/dev/null
+check "a binary file with nothing to replace is read clean (0)" "$?" "0"
+
+fresh_text
+mkdir -p "$TX/job"
+printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/job/timeline.jsonl"
+printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/job/notes.txt"
+run_text --apply >/dev/null
+check "a .jsonl under a text root is still REFUSED when it would not parse" \
+      "$(grep -cF "$SHAPELESS" "$TX/job/timeline.jsonl")" "1"
+check "...while the same bytes in a text file are scrubbed" \
+      "$(grep -cF "$SHAPELESS" "$TX/job/notes.txt")" "0"
+
+fresh_text
+rm -rf "$T/outside"; mkdir -p "$T/outside/dir"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$T/outside/file.txt"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$T/outside/dir/file.txt"
+ln -s "$T/outside/file.txt" "$TX/link.txt"
+ln -s "$T/outside/dir" "$TX/linkdir"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/own.txt"
+run_text --apply >/dev/null
+check "a text root's own file is scrubbed in this run" "$(grep -cF "$SHAPELESS" "$TX/own.txt")" "0"
+check "...a symlink to a file outside it is not followed" "$(grep -cF "$SHAPELESS" "$T/outside/file.txt")" "1"
+check "...nor one to a directory" "$(grep -cF "$SHAPELESS" "$T/outside/dir/file.txt")" "1"
+
+fresh_text
+mkdir -p "$TX/locked"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/locked/f.txt"
+chmod 000 "$TX/locked"
+OUT="$(run_text --apply --json)"
+chmod 755 "$TX/locked"
+check "a directory under a text root that cannot be listed is a SKIP, said and counted" \
+      "$(grep -c '^SKIP (unreadable directory) ' <<<"$OUT"):$(summary skipped <<<"$OUT")" "1:1"
+
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/notes.txt"
+OUT="$(run_text --dry-run)"
+check "a dry run over a text root would scrub a text file, and refuses nothing" \
+      "$(grep -c '^would scrub .*notes.txt' <<<"$OUT"):$(grep -c '^REFUSED' <<<"$OUT")" "1:0"
+
+# A leftover backup the sweep keeps (the file beside it is unexplained) must
+# stay as it is: listed as a text file, it would be scrubbed and backed up.
+fresh_text
+printf 'unrelated\n' > "$TX/notes.txt"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/notes.txt.prescrub"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/other.txt"
+run_text --apply >/dev/null
+check "a run over a text root scrubs its files" "$(grep -cF "$SHAPELESS" "$TX/other.txt")" "0"
+check "...but leaves a kept backup as it is, never reading it as a file" \
+      "$(grep -cF "$SHAPELESS" "$TX/notes.txt.prescrub")" "1"
+
+# history.jsonl is one file in ~/.claude, not a directory.
+HIST="$T/history.jsonl"
+run_hist() {
+    SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --root "$HIST" "$@" 2>&1
+}
+recorded() {
+    "$PY" -c 'import json, os, sys
+files = json.load(open(sys.argv[1]))["files"]
+print("recorded" if os.path.realpath(sys.argv[2]) in files else "not recorded")' "$STATE/seen.json" "$1" 2>/dev/null \
+        || echo "no record"
+}
+fresh; rm -f "$HIST" "$HIST.prescrub"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$HIST"
+run_hist --apply >/dev/null
+check "a root that is one file (history.jsonl) is scrubbed" "$(grep -c 'REDACTED:by-name' "$HIST")" "1"
+
+fresh; rm -f "$HIST" "$HIST.prescrub"
+line "env\\nGH_TOKEN=<REDACTED:by-name>\\nend" > "$HIST"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$HIST.prescrub"
+run_hist --apply >/dev/null
+check "a leftover backup beside a one-file root is swept" \
+      "$([[ -e "$HIST.prescrub" ]] && echo there || echo gone)" "gone"
+
+fresh; rm -f "$HIST" "$HIST.prescrub"
+line "nothing here" > "$HIST"
+run_hist --apply >/dev/null
+check "a one-file root read clean is recorded" "$(recorded "$HIST")" "recorded"
+printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" >> "$HIST"
+run_hist --apply >/dev/null
+check "...and once refused, its old entry is not kept" "$(recorded "$HIST")" "not recorded"
+rm -f "$HIST"
+
+echo
+echo "=== discovery: the built-in config dir, and the list that adds more ==="
+
+# The only rows that exercise discovery. Everything above names its roots
+# outright. HOME is redirected because that is exactly what discovery reads. A
+# second config dir stands for a machine that runs sessions under several: the
+# list names it, by a glob.
+FAKE="$T/home"
+LISTED="$FAKE/more-config-dirs/second"
+CONFIG_DIRS_LIST="$FAKE/.config/secret-redaction/config-dirs"
+write_config_dirs_list() {
+    mkdir -p "${CONFIG_DIRS_LIST%/*}" || fatal "cannot create the list's directory"
+    printf '%s\n' "$@" > "$CONFIG_DIRS_LIST"
+}
+run_discovery() { HOME="$FAKE" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply 2>&1; }
+fresh
+rm -rf "$FAKE"
+mkdir -p "$FAKE/.claude/projects/p" "$LISTED/projects/q"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$FAKE/.claude/projects/p/a.jsonl"
+line "env\\nLINEAR_API_KEY=$SHAPELESS\\nend" > "$LISTED/projects/q/b.jsonl"
+run_discovery >/dev/null
+check "discovery finds ~/.claude/projects with no override and no list" \
+      "$(grep -c 'REDACTED:by-name' "$FAKE/.claude/projects/p/a.jsonl")" "1"
+check "...and with no list, no other config dir" \
+      "$(grep -cF "$SHAPELESS" "$LISTED/projects/q/b.jsonl"):$(logline | grep -o 'roots=[0-9]*')" "1:roots=1"
+
+# shellcheck disable=SC2088  # the literal ~ is the fixture: the subject expands it.
+write_config_dirs_list '# more config dirs' '' '~/more-config-dirs/*' '~/no-such-directory/*'
+run_discovery >/dev/null
+check "a config dir the list names by a glob is searched too, past a comment and a blank line" \
+      "$(grep -c 'REDACTED:by-name' "$LISTED/projects/q/b.jsonl")" "1"
+check "...counting both as roots" "$(logline | grep -o 'roots=[0-9]*')" "roots=2"
+
+# A list that exists and cannot be used stops the run: read as empty, it would
+# be a narrower sweep that looks like a full one.
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$FAKE/.claude/projects/p/c.jsonl"
+chmod 000 "$CONFIG_DIRS_LIST"
+OUT="$(run_discovery)"; RC_LIST=$?
+chmod 600 "$CONFIG_DIRS_LIST"
+check "a list of config dirs that cannot be read is COULD NOT RUN (2), said, with nothing touched" \
+      "$RC_LIST:$(grep -c 'the list of config dirs cannot be used' <<<"$OUT"):$(grep -cF "$SHAPELESS" "$FAKE/.claude/projects/p/c.jsonl")" \
+      "2:1:1"
+# The run starts where the relative line names a directory, so being relative
+# is the line's one fault: a timer and a run by hand start in different places,
+# and the line would name a different directory in each.
+write_config_dirs_list 'more-config-dirs/second'
+OUT="$(cd "$FAKE" && run_discovery)"; RC_RELATIVE=$?
+check "...and so is a list with a line that is not an absolute path, which names the line" \
+      "$RC_RELATIVE:$(grep -c 'line 1: .*is not an absolute path' <<<"$OUT"):$(grep -cF "$SHAPELESS" "$FAKE/.claude/projects/p/c.jsonl")" "2:1:1"
+write_config_dirs_list "$FAKE/more-config-dirs/no-such-dir"
+OUT="$(run_discovery)"; RC_NO_SUCH_DIR=$?
+check "...and so is a list with a plain path that names no directory: a typo must not narrow the sweep" \
+      "$RC_NO_SUCH_DIR:$(grep -c 'no-such-dir' <<<"$OUT"):$(grep -cF "$SHAPELESS" "$FAKE/.claude/projects/p/c.jsonl")" "2:1:1"
+
+# Where the list is looked for.
+rm -f "$CONFIG_DIRS_LIST"
+mkdir -p "$T/elsewhere" "$T/xdg/secret-redaction"
+printf '%s\n' "$LISTED" > "$T/elsewhere/list"
+line "env\\nLINEAR_API_KEY=$SHAPELESS\\nend" > "$LISTED/projects/q/d.jsonl"
+HOME="$FAKE" SCRUB_CONFIG_DIRS_FILE="$T/elsewhere/list" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "SCRUB_CONFIG_DIRS_FILE names the list outright, and a line may be a plain absolute path" \
+      "$(grep -cF "$SHAPELESS" "$LISTED/projects/q/d.jsonl")" "0"
+printf '%s\n' "$LISTED" > "$T/xdg/secret-redaction/config-dirs"
+line "env\\nLINEAR_API_KEY=$SHAPELESS\\nend" > "$LISTED/projects/q/e.jsonl"
+HOME="$FAKE" XDG_CONFIG_HOME="$T/xdg" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "...and XDG_CONFIG_HOME moves where it is looked for" \
+      "$(grep -cF "$SHAPELESS" "$LISTED/projects/q/e.jsonl")" "0"
+
+# A session's own config dir is not a root unless the list names it: a timer
+# has no session, and a run by hand must cover what the timer does, no more.
+mkdir -p "$T/session-config/projects/s"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$T/session-config/projects/s/f.jsonl"
+HOME="$FAKE" CLAUDE_CONFIG_DIR="$T/session-config" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "CLAUDE_CONFIG_DIR is never read" \
+      "$(grep -cF "$SHAPELESS" "$T/session-config/projects/s/f.jsonl")" "1"
+
+# The four places beside projects/. A checkpoint (file-history) is what a
+# rewind writes back, and a job's file may be a running job's working copy, so
+# those two wait until a file has gone SCRUB_SETTLE_HOURS (72) unchanged. Pastes
+# and the prompt history do not wait. ctime is the age, not mtime: a checkpoint
+# keeps the mtime of the file it copies.
+fresh
+rm -rf "$FAKE"
+ACCT="$LISTED"
+mkdir -p "$FAKE/.claude/projects" "$FAKE/.claude/paste-cache" "$FAKE/.claude/file-history/s1" \
+         "$FAKE/.claude/jobs/j1/tmp" "$ACCT/file-history/s2"
+# shellcheck disable=SC2088  # the literal ~ is the fixture: the subject expands it.
+write_config_dirs_list '~/more-config-dirs/*'
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$FAKE/.claude/history.jsonl"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$FAKE/.claude/paste-cache/a1.txt"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$FAKE/.claude/file-history/s1/f0@v1"
+printf "grep -E '^SERVICE_PASSWORD=[^-a-z0-9]' .env\nAPI_TOKEN={{secrets.API_TOKEN}}\nGH_TOKEN=%s\nCI_SECRET=\"{{ secrets.CI_SECRET }}\"\nDB_PASSWORD=\"%s\"\n" \
+    "$SHAPELESS" "words of a checkpoint passphrase" > "$FAKE/.claude/file-history/s1/f1@v1"
+# Only a whole assignment line reads a quoted value in a checkpoint, ending in
+# `\n` or `\r\n`.
+{
+  printf '  export SMTP_PASSWORD='\''an exported passphrase'\'' # set\n'
+  printf 'CRLF_PASSWORD="a passphrase with a crlf"\r\n'
+  printf 'X_TOKEN="kept on a command line" && make\n'
+  printf 'q = "MY_TOKEN=".tokenvalue."&format";\n'
+  # shellcheck disable=SC2016  # the literal ${{ … }} is the fixture.
+  printf '%s\n' "export GH_TOKEN='\${{ secrets.GH_TOKEN }}'" "API_TOKEN='<your token here>'"
+} >> "$FAKE/.claude/file-history/s1/f1@v1"
+{
+  printf '{"note": "GH_TOKEN=%s"}\n' "$SHAPELESS"
+  printf '["MY_TOKEN=", true, false, "a value after"]\n'
+} > "$FAKE/.claude/jobs/j1/state.json"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$FAKE/.claude/jobs/j1/tmp/settings.py"
+printf 'a file of the repository\n' > "$FAKE/.claude/jobs/j1/tmp/notes.txt"
+printf 'another, named like a backup\n' > "$FAKE/.claude/jobs/j1/tmp/notes.txt.prescrub"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$ACCT/file-history/s2/f0@v1"
+run_fake() { HOME="$FAKE" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1; }
+run_fake
+check "discovery finds ~/.claude/history.jsonl" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/history.jsonl")" "0"
+check "...and ~/.claude/paste-cache, read at once" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/paste-cache/a1.txt")" "0"
+check "...but leaves a checkpoint written just now for a later run" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/file-history/s1/f0@v1")" "1"
+check "...and a job's record the same" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/jobs/j1/state.json")" "1"
+check "...and the audit line says how many wait" "$(logline | grep -o 'settling=[0-9]*')" "settling=4"
+touch -d '10 days ago' "$FAKE/.claude/file-history/s1/f0@v1"
+run_fake
+check "a checkpoint with an old mtime but a new ctime still waits" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/file-history/s1/f0@v1")" "1"
+OUT="$(HOME="$FAKE" SCRUB_TRANSCRIPT_STATE="$STATE" SCRUB_SETTLE_HOURS=0 "$SCRUB" --apply 2>&1)"
+check "a file named like a backup in a job's tmp/ is not taken for this tool's" \
+      "$(grep -c 'LEFTOVER' <<<"$OUT")" "0"
+check "with SCRUB_SETTLE_HOURS=0 a checkpoint is scrubbed" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/file-history/s1/f0@v1")" "0"
+check "...and a job's record" "$(grep -cF "$SHAPELESS" "$FAKE/.claude/jobs/j1/state.json")" "0"
+check "...but never a job's tmp/, a working copy of a repository" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/jobs/j1/tmp/settings.py")" "1"
+check "...and a listed config dir's own file-history" "$(grep -cF "$SHAPELESS" "$ACCT/file-history/s2/f0@v1")" "0"
+check "in a checkpoint, code under a credential's name (a regex class, a template) is left alone" \
+      "$(grep -c -e "=\[^-a-z0-9\]" -e '={{secrets' "$FAKE/.claude/file-history/s1/f1@v1"):$(grep -cF "$SHAPELESS" "$FAKE/.claude/file-history/s1/f1@v1")" "2:0"
+# The bracket test reads what stands inside the quotes, as the placeholder test does.
+check "...and so is a quoted template" \
+      "$(grep -cx -F 'CI_SECRET="{{ secrets.CI_SECRET }}"' "$FAKE/.claude/file-history/s1/f1@v1")" "1"
+# Single-quoted too. The literal-text override (a value opening with `$` or `<`
+# is literal text inside single quotes) applies only to a value with no
+# whitespace: a template or filler with spaces is still a placeholder.
+check "...and so are single-quoted templates and filler with spaces in them" \
+      "$(grep -cx -F -e "export GH_TOKEN='\${{ secrets.GH_TOKEN }}'" -e "API_TOKEN='<your token here>'" \
+         "$FAKE/.claude/file-history/s1/f1@v1")" "2"
+check "...while a quoted credential in a checkpoint is replaced, its quotes kept" \
+      "$(grep -cx -F 'DB_PASSWORD="<REDACTED:by-name>"' "$FAKE/.claude/file-history/s1/f1@v1")" "1"
+check "...and so is an exported one, its indentation and comment kept" \
+      "$(grep -cx -F "  export SMTP_PASSWORD='<REDACTED:by-name>' # set" "$FAKE/.claude/file-history/s1/f1@v1")" "1"
+# A checkpoint is written back over working code, so a quoted value anywhere
+# but a whole assignment line is left to the bare grammar, which stops at its quote.
+check "...and so is one on a line ending in \\r\\n" \
+      "$(grep -c -F 'CRLF_PASSWORD="<REDACTED:by-name>"' "$FAKE/.claude/file-history/s1/f1@v1")" "1"
+check "...but a quoted value in a command or an expression in a checkpoint is left alone" \
+      "$(grep -cx -F -e 'X_TOKEN="kept on a command line" && make' -e 'q = "MY_TOKEN=".tokenvalue."&format";' \
+         "$FAKE/.claude/file-history/s1/f1@v1")" "2"
+check "...and so is the JSON between two strings in a job's .json file" \
+      "$(grep -cx -F '["MY_TOKEN=", true, false, "a value after"]' "$FAKE/.claude/jobs/j1/state.json")" "1"
+SCRUB_SETTLE_HOURS=soon run_fake
+check "a SCRUB_SETTLE_HOURS that is not a number is COULD NOT RUN (2)" "$?" "2"
+SCRUB_SETTLE_HOURS=-1 run_fake
+check "...and so is a negative one" "$?" "2"
+
+# An empty entry in a root variable (a trailing colon, say) would be Path(""),
+# the working directory: as a text root, every file in it.
+fresh
+rm -rf "$T/cwd-probe"; mkdir -p "$T/cwd-probe"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$T/cwd-probe/here.jsonl"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$T/cwd-probe/here.txt"
+line "nothing here" > "$ROOT/proj/s.jsonl"
+(cd "$T/cwd-probe" && SCRUB_TRANSCRIPT_ROOTS="$ROOT:" SCRUB_TEXT_ROOTS=":" \
+    SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1)
+check "an empty entry in a root variable is not the working directory" \
+      "$(grep -cF "$SHAPELESS" "$T/cwd-probe/here.jsonl"):$(grep -cF "$SHAPELESS" "$T/cwd-probe/here.txt")" "1:1"
+
+# Any root named on the command line or in the environment replaces discovery
+# whole. A run given only a text root that also discovered ~/.claude would
+# rewrite a tree nobody named.
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$FAKE/.claude/paste-cache/b2.txt"
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/a.txt"
+HOME="$FAKE" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" --apply >/dev/null 2>&1
+check "a --text-root run scrubs its root" "$(grep -cF "$SHAPELESS" "$TX/a.txt")" "0"
+check "...and no discovered one" "$(grep -cF "$SHAPELESS" "$FAKE/.claude/paste-cache/b2.txt")" "1"
+fresh_text
+printf 'GH_TOKEN=%s\n' "$SHAPELESS" > "$TX/a.txt"
+HOME="$FAKE" SCRUB_TEXT_ROOTS="$TX" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "a run given SCRUB_TEXT_ROOTS scrubs that root" "$(grep -cF "$SHAPELESS" "$TX/a.txt")" "0"
+check "...and no discovered one" "$(grep -cF "$SHAPELESS" "$FAKE/.claude/paste-cache/b2.txt")" "1"
+fresh
+line "nothing here" > "$ROOT/proj/s.jsonl"
+HOME="$FAKE" SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply >/dev/null 2>&1
+check "a run given only transcript roots leaves the discovered text roots alone" \
+      "$(grep -cF "$SHAPELESS" "$FAKE/.claude/paste-cache/b2.txt")" "1"
+
+echo
+echo "=== one table: the scrub and the filter advertise the same rules ==="
+
+# Both tools read one rule table, so neither can cover a credential the other
+# does not. What is compared is the LABELS each advertises, never their
+# patterns: those differ by where the text is read, and should. The count is
+# asserted against a literal (EXPECTED_RULES, at the top) so that two empty
+# lists cannot agree with each other.
+check "the scrubber advertises $EXPECTED_RULES rules" \
+      "$("$SCRUB" --rules | wc -l | tr -d ' ')" "$EXPECTED_RULES"
+check "the filter advertises the same rules, label for label" \
+      "$(comm -3 <("$REDACT" --rules) <("$SCRUB" --rules) | tr '\n' ' ')" ""
+
+# --rules is introspection: it must answer on a machine with no transcript root
+# at all, which is every CI runner, and it must not write.
+BEFORE_RULES="$(manifest)"
+"$SCRUB" --rules >/dev/null 2>&1
+check "--rules needs no transcript root and exits 0" "$?" "0"
+check "...and writes nothing" \
+      "$([[ "$BEFORE_RULES" == "$(manifest)" ]] && echo same || echo changed)" "same"
+
+# And the loop closes here: a rule can be in the table, pass every row above,
+# and still never be exercised. Every label but `by-name` (which has its own
+# group) must have a fixture in SHAPE_FIXTURES.
+fixture_labels="$(printf '%s\n' "${SHAPE_FIXTURES[@]}" | sed 's/|.*//' | sort -u)"
+check "every advertised rule has a fixture in this suite" \
+      "$(comm -23 <("$SCRUB" --rules | grep -v '^by-name$') \
+                  <(printf '%s\n' "$fixture_labels") | tr '\n' ' ')" ""
+
+# --- the counts this suite is documented as running --------------------------
+# docs_claim pins a number the guide quotes to this suite's own. It greps for a
+# FIXED needle built from that number and never parses a count out of prose: a
+# pattern has to guess the shape of a sentence, and fails by matching nothing,
+# which reads exactly like a pass. Whitespace is squashed because the sentence
+# may wrap.
+docs_claim() {
+  local documented_file="$REPO/$1" needle="${2-}"
+  # The needle is mandatory. `tr` squashes the whole page onto one line, so an
+  # empty needle matches it once: the same answer a real match gives, from a
+  # page it never looked at.
+  [[ -n "$needle" ]] || { printf 'no needle given'; return; }
+  [[ -r "$documented_file" ]] || { printf 'cannot read %s' "$1"; return; }
+  tr -s '[:space:]' ' ' <"$documented_file" | grep -c -F "$needle"
+}
+
+printf '\nthe counts this suite is documented as running\n'
+check "docs/guide.md says $EXPECTED_ROWS checks" \
+      "$(docs_claim docs/guide.md "\`scripts/test-scrub-transcript-secrets.sh\` ($EXPECTED_ROWS checks")" 1
+check "docs/guide.md says $EXPECTED_RULES rule labels" \
+      "$(docs_claim docs/guide.md "the same $EXPECTED_RULES rule labels")" 1
+# The unreadable branch needs a row of its own or nothing ever takes it, and a
+# branch nothing takes is free to be wrong.
+check "a documented file that cannot be read is not a pass" \
+      "$(docs_claim no/such/file.md "anything")" "cannot read no/such/file.md"
+check "an empty needle is not a pass either" \
+      "$(docs_claim docs/guide.md "")" "no needle given"
+
+echo
+printf '=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+if (( PASS + FAIL != EXPECTED_ROWS )); then
+    printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
+        "$EXPECTED_ROWS" "$((PASS + FAIL))"
+    FAIL=$((FAIL + 1))
+fi
+(( FAIL == 0 ))

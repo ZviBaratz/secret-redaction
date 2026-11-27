@@ -1,0 +1,583 @@
+#!/usr/bin/env bash
+#
+# scripts/test-redact-secrets.sh
+# ==============================
+#
+# State table for the filter, bin/redact-secrets.
+#
+# The rows fall into two groups, and the SECOND is the one that matters:
+#
+#   1. Does it redact what it should?  A miss costs a leaked credential.
+#   2. Does it leave everything else alone?  A false positive costs the whole
+#      filter, because one that mangles ordinary output is taken out of the
+#      pipeline within a day and then redacts nothing. Many rows here are
+#      group 2 on purpose.
+#
+# Requires: bash and python3. No network, no secrets.
+#
+# Usage: scripts/test-redact-secrets.sh
+# Exit:  0 every row passed, 1 a row failed, 2 could not run.
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Overridable, so that a candidate can be tested where it is.
+REDACT="${REDACT:-$REPO/bin/redact-secrets}"
+SCRUB="${SCRUB:-$REPO/bin/scrub-transcript-secrets}"
+
+PASS=0; FAIL=0
+ok()    { printf '  \033[0;32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()   { printf '  \033[1;31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+check() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1 — expected '$3', got '$2'"; fi; }
+fatal() { printf '\033[1;31mFATAL\033[0m: %s\n' "$*" >&2; exit 2; }
+
+PY="$(command -v python3)" || fatal "python3 is required to run this suite"
+[[ -x "$REDACT" ]] || fatal "not executable: $REDACT"
+[[ -x "$SCRUB" ]] || fatal "not executable: $SCRUB"
+
+# The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
+# not outcomes; only the total at the end catches a check that stopped running.
+EXPECTED_ROWS=158
+EXPECTED_RULES=16
+
+T="$(mktemp -d)" || fatal "cannot create a temp dir"
+trap 'rm -rf "$T"' EXIT
+
+# Synthetic credentials, built at runtime so this file contains no string that
+# looks like one: gitleaks and detect-private-key run over this repository in
+# pre-commit, and a fixture that trips the repository's own scanners is a test
+# nobody can commit. Every fixture shaped like a credential is assembled, never
+# literal, including the low-entropy hex, which exists to prove that NAME-based
+# redaction catches what shape-based redaction cannot see. The few literal
+# values are plain words.
+GHO="gho_$(printf 'A%.0s' {1..36})"
+PAT="github_pat_$(printf 'B%.0s' {1..30})"
+ANT="sk-ant-$(printf 'C%.0s' {1..40})"
+AWS="AKIA$(printf 'D%.0s' {1..16})"
+# The VPN shapes. The blob is assembled for the same reason as everything
+# above: this file must contain no string that reads as a live SAML
+# re-authentication URL.
+# The blob carries percent-encoding, because a real one does: the value is
+# deflate+base64 then URL-encoded, so +, / and = arrive as %2B, %2F and %3D. A
+# fixture of plain base64 lets a mutant that drops % from the character class
+# survive: the rule still matches, just not to the end of the value.
+SAMLBLOB="$(printf 'AbCdEfGhIjKl%%2Bx%%2Fy%%3D%.0s' {1..4})"
+SAMLHOST="idp.example.com"
+SAMLURL="https://${SAMLHOST}/sso/saml?tenant=example&SAMLRequest=${SAMLBLOB}"
+
+echo
+echo "=== redact-secrets: the shapes it must catch ==="
+red() { printf '%s' "$1" | "$REDACT"; }
+check "github oauth token"  "$(red "tok=$GHO")"            "tok=<REDACTED:github-token>"
+check "github fine-grained" "$(red "tok=$PAT")"            "tok=<REDACTED:github-pat>"
+check "anthropic key"       "$(red "k=$ANT")"              "k=<REDACTED:anthropic-key>"
+check "aws access key id"   "$(red "id=$AWS")"             "id=<REDACTED:aws-access-key-id>"
+check "bearer header"       "$(red 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123')" \
+                            "Authorization: Bearer <REDACTED:bearer>"
+check "url password"        "$(red 'https://u:pw123456@h/x')" "https://u:<REDACTED:url-password>@h/x"
+# Split so the literal header never appears in this file: it is exactly what
+# pre-commit's detect-private-key greps for, and a fixture that trips the repo's
+# own scanners is a test nobody can commit.
+PKH="-----BEGIN RSA PRIV""ATE KEY-----"
+check "private key header"  "$(red "${PKH}MIIEpAIBAAK")" "${PKH}<REDACTED:private-key>"
+# Shape matching cannot know that 32 hex characters is a secret; name matching
+# can, in the VAR=value shapes an env dump produces.
+HEX32="$(printf 'ab%.0s' {1..16})"   # 32 chars, deliberately low-entropy
+check "secret by NAME, unguessable shape" \
+      "$(red "APP_MESSAGING_TOKEN=$HEX32")" \
+      "APP_MESSAGING_TOKEN=<REDACTED:by-name>"
+check "…and other name suffixes" "$(red 'DB_PASSWORD=hunter2')" "DB_PASSWORD=<REDACTED:by-name>"
+# A quoted value with spaces in it: the bare rule ends a value at the first
+# space, and alone would print the rest of the passphrase. A quoted one ends at
+# its quote.
+check "a double-quoted value is redacted to its closing quote" \
+      "$(red 'export DB_PASSWORD="correct horse battery" # set')" "export DB_PASSWORD=<REDACTED:by-name> # set"
+check "…and a single-quoted one" \
+      "$(red "export SMTP_PASSWORD='correct horse battery' # set")" "export SMTP_PASSWORD=<REDACTED:by-name> # set"
+check "…and a quoted one under a _PAT name" \
+      "$(red 'NOTION_PAT="two words" # set')" "NOTION_PAT=<REDACTED:by-name> # set"
+check "a quote that never closes is redacted as a bare value, to the first space" \
+      "$(red 'GH_TOKEN="unclosed value')" "GH_TOKEN=<REDACTED:by-name> value"
+# Escapes: JSON output (gh api, jq) spells the quotes \"…\"; inside double
+# quotes \" is part of the value; inside single quotes '\'' puts a ' in it.
+check "an escaped-quoted value in JSON output is redacted whole" \
+      "$(red 'x DB_PASSWORD=\"correct horse battery\" y')" "x DB_PASSWORD=<REDACTED:by-name> y"
+check "…and a double-quoted one holding an escaped quote" \
+      "$(red 'DB_PASSWORD="abc\"def ghi" # set')" "DB_PASSWORD=<REDACTED:by-name> # set"
+check "…and a single-quoted one holding the shell's '\\'' idiom" \
+      "$(red "P_TOKEN='it'\\''s a secret' # set")" "P_TOKEN=<REDACTED:by-name> # set"
+# A value that could take its closing quote would run on to the last quote on
+# the line.
+check "a double-quoted value ends at its first closing quote" \
+      "$(red 'DB_PASSWORD="a b" MODE="kept as it is"')" 'DB_PASSWORD=<REDACTED:by-name> MODE="kept as it is"'
+check "…and an escaped-quoted one" \
+      "$(red 'DB_PASSWORD=\"a b\" MODE=\"kept as it is\"')" 'DB_PASSWORD=<REDACTED:by-name> MODE=\"kept as it is\"'
+check "an escaped-quoted value holding an escape pair is redacted whole" \
+      "$(red 'x DB_PASSWORD=\"pa\\ss two words\" y')" "x DB_PASSWORD=<REDACTED:by-name> y"
+# A quote after `=` that closes a string opens no value: a source listing
+# piped through here must still show the code that follows it.
+check "a quote that closes a string, then code, is not read as a quoted value" \
+      "$(red 'cmd = "export GH_TOKEN=" + token + " && run"')" 'cmd = "export GH_TOKEN=<REDACTED:by-name> + token + " && run"'
+check "…but a passphrase opening with a separator is redacted whole" \
+      "$(red 'DB_PASSWORD="&abc def ghi" # set')" "DB_PASSWORD=<REDACTED:by-name> # set"
+# `]` right after `[^` is a literal member of a class, so a stray one there
+# would refuse it as a value's first character, in all three quotings.
+check "…and so is one opening with ], in each quoting" \
+      "$(red "A_PASSWORD=\"]ab cd\" B_PASSWORD=']ab cd' C_PASSWORD=\\\"]ab cd\\\" end")" \
+      "A_PASSWORD=<REDACTED:by-name> B_PASSWORD=<REDACTED:by-name> C_PASSWORD=<REDACTED:by-name> end"
+# shellcheck disable=SC2016  # the literal $X is the fixture.
+check "a quote right after a closing one opens no value, so later code still shows" \
+      "$(red "echo \"export GH_TOKEN=\"'\$X' and \"more words\"")" \
+      'echo "export GH_TOKEN=<REDACTED:by-name> and "more words"'
+check "…and an escaped one never runs past a line break (\\n) in JSON output" \
+      "$(red 'x GH_TOKEN=\"\n  run(\"a b\")')" 'x GH_TOKEN=<REDACTED:by-name>  run(\"a b\")'
+check "…nor from the middle of a value" \
+      "$(red 'x GH_TOKEN=\"ab\n  run(\"c d\")')" 'x GH_TOKEN=<REDACTED:by-name>  run(\"c d\")'
+# Notion and Linear. A NOTION_PAT is the case two rules exist for: with PAT
+# absent from the names and `ntn_` absent from the shapes, both rules miss, and
+# the token prints in full through the very pipe meant to stop it.
+NTN="ntn_$(printf 'f%.0s' {1..43})"
+LIN="lin_api_$(printf 'g%.0s' {1..40})"
+check "notion token by name"  "$(red "NOTION_PAT=$NTN")"  "NOTION_PAT=<REDACTED:by-name>"
+check "notion token by shape, bare in prose" \
+      "$(red "see $NTN here")" "see <REDACTED:notion-token> here"
+check "linear key by shape, bare in prose" \
+      "$(red "see $LIN here")" "see <REDACTED:linear-key> here"
+check "linear key by name too" "$(red "LINEAR_API_KEY=$LIN")" \
+                               "LINEAR_API_KEY=<REDACTED:by-name>"
+# The AWS Client VPN shapes. Both are shape rules: they appear bare in a log
+# line and inside a URL, never as VAR=value, so no name rule can reach them.
+check "saml request inside a re-auth URL" \
+      "$(red "Attempting to open browser with URL: $SAMLURL")" \
+      "Attempting to open browser with URL: https://${SAMLHOST}/sso/saml?tenant=example&SAMLRequest=<REDACTED:saml-request>"
+check "vpn re-auth challenge" \
+      "$(red "AUTH_FAILED,CRV1:R:instance-0a1b2c3d:${SAMLBLOB}")" \
+      "AUTH_FAILED,CRV1:<REDACTED:vpn-auth-challenge>"
+# The challenge value is dropped to the first whitespace, not to end of line: the
+# client writes the user's name after it, and a rule eating the rest of the line
+# would take the surrounding log context with it.
+check "the challenge stops at whitespace" \
+      "$(red "AUTH_FAILED,CRV1:R:instance-0a1b:${SAMLBLOB} connecting")" \
+      "AUTH_FAILED,CRV1:<REDACTED:vpn-auth-challenge> connecting"
+# The 6.x client's spelling has no AUTH_FAILED in front of it, which is why the
+# rule is anchored on CRV1: alone. It stops at the quote.
+check "vpn re-auth challenge, as the 6.x daemon logs it" \
+      "$(red "OvpnEvent { name: \"DYNAMIC_CHALLENGE\", info: \"CRV1:R:instance-1/1111/0000-aaaa:${SAMLBLOB}\" })")" \
+      'OvpnEvent { name: "DYNAMIC_CHALLENGE", info: "CRV1:<REDACTED:vpn-auth-challenge>" })'
+# Belt to the rows above: no base64-shaped run of the blob survives anywhere,
+# whatever the surrounding text. An equality row pins one spelling; this pins the
+# property.
+check "no 20+ char blob survives either shape" \
+      "$(red "$SAMLURL AUTH_FAILED,CRV1:R:i:${SAMLBLOB}" \
+         | grep -oE '[A-Za-z0-9%+/=_-]{20,}' | grep -vc 'REDACTED')" "0"
+
+# The four shapes with no row above, so that every shape has a row of its own
+# in a pipe: a shape whose form in a pipe broke would otherwise fail no row.
+XOX="xoxb-$(printf '1%.0s' {1..20})"
+ASIA_ID="ASIA$(printf 'Q%.0s' {1..16})"
+GLPAT="glpat-$(printf 'D%.0s' {1..24})"
+AWS_SECRET_VALUE="$(printf 'z%.0s' {1..40})"
+check "slack token" "$(red "tok=$XOX")" "tok=<REDACTED:slack-token>"
+check "aws temporary key id" "$(red "id=$ASIA_ID")" "id=<REDACTED:aws-temp-key-id>"
+check "gitlab token" "$(red "tok=$GLPAT")" "tok=<REDACTED:gitlab-pat>"
+check "aws secret key, its name kept" \
+      "$(red "aws_secret_access_key = $AWS_SECRET_VALUE")" "aws_secret_access_key = <REDACTED:aws-secret>"
+# A label the filter advertises and no row expects is a rule nothing here pins.
+labels_without_a_row=""
+for label in $("$REDACT" --rules); do
+    grep -q -F "<REDACTED:$label>" "${BASH_SOURCE[0]}" || labels_without_a_row+="$label "
+done
+check "every label the filter advertises is expected by some row of this suite" "$labels_without_a_row" ""
+
+# A password in a URL, whatever the scheme: a database's address is the one
+# credential in an environment that no name rule can reach.
+check "a password in a URL of another scheme" \
+      "$(red 'DATABASE_URL=postgres://app:pw123456@db.internal/app')" \
+      "DATABASE_URL=postgres://app:<REDACTED:url-password>@db.internal/app"
+check "…and one with no user in front of it" \
+      "$(red 'redis://:pw123456@cache:6379/0')" "redis://:<REDACTED:url-password>@cache:6379/0"
+check "a URL with a user and no password is untouched" \
+      "$(red 'ssh://git@git.example.com:22/org/repo.git')" "ssh://git@git.example.com:22/org/repo.git"
+check "…and a port is not a password" "$(red 'http://localhost:8080/a@b')" "http://localhost:8080/a@b"
+
+# A name in capitals need not follow whitespace. It follows a quote where an
+# environment is printed as a list of strings, an `=` in a unit file, a comma
+# in a joined list.
+check "a name inside a quoted string, its closing quote kept" \
+      "$(red "    \"DB_PASSWORD=$HEX32\",")" '    "DB_PASSWORD=<REDACTED:by-name>",'
+check "…with spaces in the value" \
+      "$(red '"DB_PASSWORD=correct horse battery", "USER=app"')" '"DB_PASSWORD=<REDACTED:by-name>", "USER=app"'
+check "a name after an equals sign, as a unit file spells an environment" \
+      "$(red "Environment=GH_TOKEN=$HEX32")" "Environment=GH_TOKEN=<REDACTED:by-name>"
+check "a name after a comma" "$(red "A=1,X_TOKEN=$HEX32 and more")" "A=1,X_TOKEN=<REDACTED:by-name> and more"
+check "a name after an opening bracket" \
+      "$(red "run(GH_TOKEN=$HEX32 now")" "run(GH_TOKEN=<REDACTED:by-name> now"
+
+# One row per word a credential's name may hold, so that a word dropped from
+# the table fails here.
+for name in GH_TOKEN CLIENT_SECRET DB_PASSWORD MYSQL_PASSWD X_API_KEY STRIPE_APIKEY GCP_CREDENTIALS; do
+    check "a name in capitals holding its word: $name" "$(red "$name=$HEX32")" "$name=<REDACTED:by-name>"
+done
+
+echo
+echo "=== redact-secrets: what it must NOT touch ==="
+# A redactor that mangles ordinary output gets removed from commands, and then
+# it redacts nothing at all.
+check "a 40-char git sha"    "$(red 'commit 9f3a2b1c4d5e6f708192a3b4c5d6e7f809a1b2c3')" \
+                             "commit 9f3a2b1c4d5e6f708192a3b4c5d6e7f809a1b2c3"
+check "a 32-hex md5"         "$(red 'md5 d41d8cd98f00b204e9800998ecf8427e')" \
+                             "md5 d41d8cd98f00b204e9800998ecf8427e"
+check "an ordinary VAR"      "$(red 'MY_VAR=hello')"        "MY_VAR=hello"
+check "a lowercase token flag" "$(red 'curl --token=abc')"  "curl --token=abc"
+check "prose"                "$(red 'the token is stored in the keyring')" \
+                             "the token is stored in the keyring"
+# The PAT rule's anchoring, and these rows are why it is a rule of its own and
+# not another entry in the alternation. That alternation is followed by
+# `[A-Z0-9_]*=`, so any form of PAT inside it has the trailing class absorb
+# whatever follows: both `PAT` and `_PAT` there redact SOME_PATH=, MY_PATHS= and
+# COMPATIBLE=. Those three rows pin that mutation.
+#
+# PATH= and PATTERN= are safe for a simpler reason, the `=` adjacency: both
+# have a character between PAT and the `=`. They are pinned by a different
+# mutation, a rule allowing PAT anywhere before the `=`.
+check "PATH is not a PAT"     "$(red 'PATH=/usr/bin:/bin')"  "PATH=/usr/bin:/bin"
+check "nor is SOME_PATH"      "$(red 'SOME_PATH=/x/y')"      "SOME_PATH=/x/y"
+check "nor MY_PATHS"          "$(red 'MY_PATHS=/a:/b')"      "MY_PATHS=/a:/b"
+check "nor COMPATIBLE"        "$(red 'COMPATIBLE=yes')"      "COMPATIBLE=yes"
+check "nor PATTERN"           "$(red 'PATTERN=foo')"         "PATTERN=foo"
+check "a short ntn_ word is not a token" "$(red 'ntn_short')" "ntn_short"
+check "a bearer of few characters is prose" "$(red 'the bearer of bad news')" "the bearer of bad news"
+# The VPN rules must not mangle the client's two ordinary log lines. Note the
+# vendor's spelling of "Succesfully": it is written here exactly as the client
+# writes it.
+check "the ACS request line is untouched" \
+      "$(red 'SAML ACS received a request: http://127.0.0.1:35001/ from Mozilla/5.0')" \
+      'SAML ACS received a request: http://127.0.0.1:35001/ from Mozilla/5.0'
+check "the assertion line is untouched" \
+      "$(red 'Succesfully retrieved and validated assertion')" \
+      'Succesfully retrieved and validated assertion'
+check "a bare AUTH_FAILED is prose"   "$(red 'AUTH_FAILED')"    'AUTH_FAILED'
+# The CRV1 rule takes one-or-more, not zero-or-more: with `*` the marker is
+# appended to a prefix carrying no value at all, which mangles prose for no gain.
+# Nothing else in this file exercises that distinction.
+check "an empty CRV1 challenge is prose" \
+      "$(red 'AUTH_FAILED,CRV1:')" 'AUTH_FAILED,CRV1:'
+check "an empty SAMLRequest is prose" "$(red 'SAMLRequest=')"   'SAMLRequest='
+check "the word SAMLRequest in prose" \
+      "$(red 'the SAMLRequest parameter is described in the SAML 2.0 spec')" \
+      'the SAMLRequest parameter is described in the SAML 2.0 spec'
+check "empty input"          "$(printf '' | "$REDACT")"     ""
+# Streaming filter: it must not swallow the command's status.
+check "exit status survives the pipe" \
+      "$(bash -c "set -o pipefail; (echo x; exit 3) | '$REDACT' >/dev/null; echo \$?")" "3"
+check "multi-line input is preserved line-for-line" \
+      "$(printf 'a\nb\nc\n' | "$REDACT" | wc -l | tr -d ' ')" "3"
+
+echo
+echo "=== redact-secrets --shapes-only: the shape rules without the by-name rules ==="
+# The by-name rules run last and overwrite a shape marker on GH_TOKEN=<shape>, so
+# a gate cannot count markers in the full output; it asks for this mode instead.
+shapes_only() { printf '%s' "$1" | "$REDACT" --shapes-only; }
+check "shapes-only: a github token is redacted" \
+      "$(shapes_only "tok=$GHO")" "tok=<REDACTED:github-token>"
+check "shapes-only: FOO_TOKEN=plainvalue passes unchanged" \
+      "$(shapes_only 'FOO_TOKEN=plainvalue')" "FOO_TOKEN=plainvalue"
+check "shapes-only: GH_TOKEN=<token shape> is redacted, labelled by the shape" \
+      "$(shapes_only "GH_TOKEN=$GHO")" "GH_TOKEN=<REDACTED:github-token>"
+check "no argument: FOO_TOKEN=plainvalue is still redacted" \
+      "$(red 'FOO_TOKEN=plainvalue')" "FOO_TOKEN=<REDACTED:by-name>"
+check "unknown flag: exit 64" \
+      "$(printf 'x' | "$REDACT" --nope >/dev/null 2>&1; echo $?)" "64"
+check "a second argument: exit 64, after the flag (usage on stderr) or after an empty first one" \
+      "$(printf 'x' | "$REDACT" --shapes-only extra 2>&1 >/dev/null; echo "rc=$?"; printf 'x' | "$REDACT" '' extra >/dev/null 2>&1; echo "rc=$?")" \
+      "usage: redact-secrets [--shapes-only] < input
+rc=64
+rc=64"
+# Pin the no-argument output byte for byte against a stored expectation, through
+# a fixture that crosses shape rules, both name rules (a suffix and `_PAT`) and plain prose.
+MULTI_RULE_FIXTURE="$(printf 'k=%s\nGH_TOKEN=%s\nNOTION_PAT=abc\nplain prose\n' "$ANT" "$GHO")"
+MULTI_RULE_EXPECTED_FULL='k=<REDACTED:anthropic-key>
+GH_TOKEN=<REDACTED:by-name>
+NOTION_PAT=<REDACTED:by-name>
+plain prose'
+MULTI_RULE_EXPECTED_SHAPES='k=<REDACTED:anthropic-key>
+GH_TOKEN=<REDACTED:github-token>
+NOTION_PAT=abc
+plain prose'
+check "no argument: a multi-rule fixture matches its stored expectation" \
+      "$(printf '%s\n' "$MULTI_RULE_FIXTURE" | "$REDACT")" "$MULTI_RULE_EXPECTED_FULL"
+check "shapes-only: the same fixture matches its stored expectation" \
+      "$(printf '%s\n' "$MULTI_RULE_FIXTURE" | "$REDACT" --shapes-only)" "$MULTI_RULE_EXPECTED_SHAPES"
+
+echo
+echo "=== a name that is the whole of a credential's word ==="
+# A name rule that takes a prefix before TOKEN, SECRET and the rest for granted
+# lets a variable called exactly PASSWORD through untouched.
+check "PASSWORD alone is a credential's name" \
+      "$(red 'PASSWORD=hunter2')" "PASSWORD=<REDACTED:by-name>"
+check "…and TOKEN" "$(red 'export TOKEN=abc123 # set')" "export TOKEN=<REDACTED:by-name> # set"
+check "…and SECRET, with a quoted value" "$(red 'SECRET="two words" # set')" "SECRET=<REDACTED:by-name> # set"
+check "…and API_KEY" "$(red 'API_KEY=abc123')" "API_KEY=<REDACTED:by-name>"
+check "…and PAT" "$(red 'PAT=abc123')" "PAT=<REDACTED:by-name>"
+check "COMPAT is not a PAT" "$(red 'COMPAT=yes')" "COMPAT=yes"
+check "nor is XPAT, with no underscore before the PAT" "$(red 'XPAT=abc123')" "XPAT=abc123"
+
+echo
+echo "=== entries separated by NUL, as /proc/<pid>/environ spells them ==="
+# A NUL separates entries as whitespace does. Read as an ordinary character, it
+# hides every name but the first, and lets the first value run to the end.
+nul_separated() { printf '%s\0' "$@" | "$REDACT" | tr '\0' '|'; }
+check "a name after a NUL is redacted, and its value ends at the next NUL" \
+      "$(nul_separated 'A=1' "GH_TOKEN=$HEX32" 'PATH=/usr/bin')" \
+      "A=1|GH_TOKEN=<REDACTED:by-name>|PATH=/usr/bin|"
+check "…and so is the first entry, without the ones after it" \
+      "$(nul_separated "DB_PASSWORD=$HEX32" 'HOME=/home/u')" "DB_PASSWORD=<REDACTED:by-name>|HOME=/home/u|"
+check "…and a key in lower case after a NUL" \
+      "$(nul_separated 'A=1' "api_key=$HEX32" 'B=2')" "A=1|api_key=<REDACTED:by-name>|B=2|"
+# A short value has no floor under a name in capitals, after a NUL as after a space.
+check "…and a short value after a NUL" \
+      "$(nul_separated 'A=1' 'DB_PASSWORD=hunter2' 'B=2')" "A=1|DB_PASSWORD=<REDACTED:by-name>|B=2|"
+
+echo
+echo "=== a key in any letter case: JSON, a dict's repr, YAML, TOML, an ini file ==="
+# A name rule that needs capitals and an `=` sees none of these, and a
+# credential store is mostly these.
+check "a JSON key" \
+      "$(red "{\"accessToken\": \"$HEX32\", \"n\": 1}")" '{"accessToken": "<REDACTED:by-name>", "n": 1}'
+check "…with no space after the colon, and spaces in the value" \
+      "$(red '{"password":"correct horse battery","user":"u"}')" '{"password":"<REDACTED:by-name>","user":"u"}'
+check "…and a value holding an escaped quote" \
+      "$(red '{"client_secret": "abc\"def ghi jkl", "n": 1}')" '{"client_secret": "<REDACTED:by-name>", "n": 1}'
+check "a key in single quotes, as a dict prints" \
+      "$(red "{'api_key': '$HEX32', 'n': 1}")" "{'api_key': '<REDACTED:by-name>', 'n': 1}"
+check "JSON carried inside a JSON string" \
+      "$(red "{\"body\": \"{\\\"refresh_token\\\":\\\"$HEX32\\\"}\"}")" \
+      '{"body": "{\"refresh_token\":\"<REDACTED:by-name>\"}"}'
+check "an ini key in lower case" "$(red "password = $HEX32")" "password = <REDACTED:by-name>"
+check "a YAML key, indented" "$(red "  token: $HEX32")" "  token: <REDACTED:by-name>"
+check "…in a list item, its quoted value replaced and its quotes kept" \
+      "$(red '- password: "correct horse battery" # set')" '- password: "<REDACTED:by-name>" # set'
+check "a TOML key with a single-quoted value" \
+      "$(red "client-secret = 'abc def ghi'")" "client-secret = '<REDACTED:by-name>'"
+check "an exported key in lower case" "$(red "export api_key=$HEX32")" "export api_key=<REDACTED:by-name>"
+check "a key in capitals followed by a colon" "$(red "DB_PASSWORD: $HEX32")" "DB_PASSWORD: <REDACTED:by-name>"
+check "a key that is the whole of a credential's word" "$(red "pat: $HEX32")" "pat: <REDACTED:by-name>"
+# One row per word a key may hold, in the letter case and with the separators
+# keys use.
+for key in auth_token client_secret db_password mysql_passwd x_api_key stripeApiKey x-api-key gcp_credentials; do
+    check "a key holding its word: $key" "$(red "$key: $HEX32")" "$key: <REDACTED:by-name>"
+done
+
+echo
+echo "=== …and what a key rule must NOT touch ==="
+check "a number under a credential's word" \
+      "$(red '{"max_tokens": 4096, "total_tokens": 123456789}')" '{"max_tokens": 4096, "total_tokens": 123456789}'
+check "a short value" "$(red '{"token_type": "bearer"}')" '{"token_type": "bearer"}'
+# shellcheck disable=SC2016  # the literal $DB_PASSWORD is the fixture.
+check "a shell variable" "$(red 'password: $DB_PASSWORD')" 'password: $DB_PASSWORD'
+check "a masked value" "$(red 'password: ************')" 'password: ************'
+check "a marker, so that a second pass changes nothing" \
+      "$(red '{"password": "<REDACTED:by-name>"}')" '{"password": "<REDACTED:by-name>"}'
+check "a short word such as null" "$(red 'token: null')" 'token: null'
+check "a quoted placeholder" \
+      "$(red '{"api_key": "your-api-key-here"}')" '{"api_key": "your-api-key-here"}'
+check "a key that only opens a sentence" \
+      "$(red 'Password: must be changed every ninety days')" 'Password: must be changed every ninety days'
+check "a key that ends in pat without being one" "$(red "compat: $HEX32")" "compat: $HEX32"
+check "--shapes-only applies no key rule" \
+      "$(shapes_only "{\"accessToken\": \"$HEX32\"}")" "{\"accessToken\": \"$HEX32\"}"
+# Pinned, so that the scope is known: a key in lower case is read only where it
+# is quoted or opens its line.
+check "uncovered: a key in lower case in the middle of a line" \
+      "$(red "note that password = $HEX32 here")" "note that password = $HEX32 here"
+check "uncovered: a command-line flag's value" \
+      "$(red "mysql --password=$HEX32 -u root")" "mysql --password=$HEX32 -u root"
+check "uncovered: a query string's parameter" \
+      "$(red "GET /callback?access_token=$HEX32&state=1")" "GET /callback?access_token=$HEX32&state=1"
+
+echo
+echo "=== a private key printed across lines ==="
+# The shape rule cuts the header's own line. The key itself is on the lines
+# below it, and a filter that works a line at a time would print every one.
+KEY_HEADER="-----BEGIN OPENSSH PRIV""ATE KEY-----"
+KEY_FOOTER="-----END OPENSSH PRIV""ATE KEY-----"
+KEY_BODY_LINE="$(printf 'M%.0s' {1..64})"
+KEY_LAST_LINE="$(printf 'N%.0s' {1..40})=="
+check "the lines of base64 are dropped; the header, the END line and the lines around are kept" \
+      "$(printf 'before\n%s\n%s\n%s\n%s\nafter\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT")" \
+      "before
+${KEY_HEADER}<REDACTED:private-key>
+$KEY_FOOTER
+after"
+check "…with CRLF line ends too" \
+      "$(printf 'x\r\n%s\r\n%s\r\n%s\r\ny\r\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c "$KEY_BODY_LINE")" "0"
+check "a key cut short has no END line, and its body is still dropped" \
+      "$(printf '%s\n%s\nand then prose\n' "$KEY_HEADER" "$KEY_BODY_LINE" | "$REDACT")" \
+      "${KEY_HEADER}<REDACTED:private-key>
+and then prose"
+check "a header with words after it on its line opens no key, so the next line is kept" \
+      "$(printf 'the header is %s in docs\nplainword\n' "$KEY_HEADER" | "$REDACT" | tail -n 1)" "plainword"
+check "a key whose body arrives in a later read is dropped all the same" \
+      "$( { printf 'x\n%s\n' "$KEY_HEADER"; sleep 0.3; printf '%s\n%s\ny\n' "$KEY_BODY_LINE" "$KEY_FOOTER"; } | "$REDACT" | grep -c "$KEY_BODY_LINE")" "0"
+check "--shapes-only drops a key's body too" \
+      "$(printf '%s\n%s\n%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_FOOTER" | "$REDACT" --shapes-only | grep -c "$KEY_BODY_LINE")" "0"
+# A key printed with a line number in front of every line, as `cat -n` and
+# file-reading tools print one.
+check "a key printed with numbered lines loses its body too" \
+      "$(printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
+
+# A key in the old encrypted PEM format: two header lines and a blank one stand
+# between the BEGIN line and the body. The body is encrypted under a passphrase
+# that can be searched for, so it goes too, and the header's marker is true.
+RSA_KEY_HEADER="-----BEGIN RSA PRIV""ATE KEY-----"
+RSA_KEY_FOOTER="-----END RSA PRIV""ATE KEY-----"
+ENCRYPTED_KEY_OUTPUT="$(printf '%s\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123ABCD\n\n%s\n%s\n%s\nafter\n' \
+    "$RSA_KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$RSA_KEY_FOOTER" | "$REDACT")"
+check "a key in the old encrypted format loses its body, and its two header lines" \
+      "$ENCRYPTED_KEY_OUTPUT" "$(printf '%s<REDACTED:private-key>\n%s\nafter' "$RSA_KEY_HEADER" "$RSA_KEY_FOOTER")"
+check "…with a line number in front of every line too" \
+      "$(printf '     1\t%s\n     2\tProc-Type: 4,ENCRYPTED\n     3\tDEK-Info: AES-128-CBC,0123ABCD\n     4\t\n     5\t%s\n     6\t%s\n' \
+          "$RSA_KEY_HEADER" "$KEY_BODY_LINE" "$RSA_KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e 'DEK-Info')" "0"
+# A blank line belongs to a key only right under those header lines. Under a
+# bare header it ends the key, and what follows it is kept.
+check "a blank line under a bare header ends the key: the word after it is kept" \
+      "$(printf '%s\n\nkeptword\n' "$RSA_KEY_HEADER" | "$REDACT")" \
+      "$(printf '%s<REDACTED:private-key>\n\nkeptword' "$RSA_KEY_HEADER")"
+
+echo
+echo "=== a stream: nothing is held back, nothing is added, nothing is joined ==="
+SLOW_WRITER_PAUSE_SECONDS=3
+check "a line is passed on before the next one arrives" \
+      "$( { printf 'first\n'; sleep "$SLOW_WRITER_PAUSE_SECONDS"; printf 'second\n'; } | "$REDACT" \
+          | { SECONDS=0; IFS= read -r line; printf '%s, early: %s' "$line" "$(( SECONDS < SLOW_WRITER_PAUSE_SECONDS ))"; cat >/dev/null; } )" \
+      "first, early: 1"
+check "a last line with no newline gets none" "$(printf 'a\nb' | "$REDACT" | wc -c | tr -d ' ')" "3"
+# The first read ends in the middle of a line, after a whole one: what is left
+# of it must wait for the rest.
+check "a credential cut in two by a read, after a whole line, is still redacted whole" \
+      "$( { printf 'first\nGH_TOKEN=abc'; sleep 0.3; printf 'def ghi\n'; } | "$REDACT")" "first
+GH_TOKEN=<REDACTED:by-name> ghi"
+LONG_LINE_BYTES=200000
+long_line_output="$( { head -c "$LONG_LINE_BYTES" /dev/zero | tr '\0' 'x'; printf ' GH_TOKEN=%s\n' "$HEX32"; } | "$REDACT")"
+check "a line longer than one read is redacted, and the rest of it kept" \
+      "$(tr -d 'x' <<< "$long_line_output"):$(tr -cd 'x' <<< "$long_line_output" | wc -c | tr -d ' ')" \
+      " GH_TOKEN=<REDACTED:by-name>:$LONG_LINE_BYTES"
+not_utf8_output="$(printf '\377\376 GH_TOKEN=%s \200\n' "$HEX32" | "$REDACT" | od -An -tx1 | tr -d ' \n')"
+check "bytes that are not UTF-8 pass through, around a redaction" \
+      "${not_utf8_output:0:4}:${not_utf8_output: -4}:$(grep -c "$(printf '%s' "$HEX32" | od -An -tx1 | tr -d ' \n')" <<< "$not_utf8_output")" \
+      "fffe:800a:0"
+
+# Many lines are redacted in one pass, which is only right if no pattern can
+# match a newline. Each pair of lines here would be joined by one that could.
+LINES_FIXTURE="$T/lines"
+{
+  printf 'k=%s\n' "$ANT"
+  printf 'a line that ends on a name: GH_TOKEN=\n'
+  printf 'and the next line\n'
+  printf 'DB_PASSWORD="a quote that opens here\n'
+  printf 'and closes" on the next line\n'
+  printf 'aws_secret_access_key =\n'
+  printf '%s\n' "$(printf 'z%.0s' {1..40})"
+  printf 'Authorization: Bearer\n'
+  printf '%s\n' "$(printf 't%.0s' {1..32})"
+  printf 'clone https://user:\n'
+  printf 'pass1234@git.example.com/r.git\n'
+  printf '{"password":\n'
+  printf '"correct horse battery"}\n'
+  printf 'password =\n'
+  printf '%s\n' "$HEX32"
+  printf 'the header is %s in docs\n' "$KEY_HEADER"
+  printf 'cmd = "export GH_TOKEN=" + token + " && run"\n'
+  printf 'NOTION_PAT=%s and tok=%s\n' "$NTN" "$GHO"
+  printf '{"accessToken": "%s"}\n' "$HEX32"
+  printf '  token: %s\n' "$HEX32"
+  printf 'pat: %s\n' "$HEX32"
+  printf '{"notion_pat": "%s"}\n' "$HEX32"
+  # What may follow a key that ends in PAT, one line each: the name rules are
+  # skipped for a run of lines that holds none of these.
+  printf "{'x_pat': '%s'}\n" "$HEX32"
+  printf '{\\"x_pat\\":\\"%s\\"}\n' "$HEX32"
+  printf 'pat = %s\n' "$HEX32"
+  printf 'pat\t= %s\n' "$HEX32"
+  printf 'pat=%s\n' "$HEX32"
+  printf 'PAT=%s\n' "$HEX32"
+  printf 'plain prose\n'
+} > "$LINES_FIXTURE"
+all_at_once="$("$REDACT" < "$LINES_FIXTURE" | sha256sum)"
+one_at_a_time="$(while IFS= read -r line; do printf '%s\n' "$line" | "$REDACT"; done < "$LINES_FIXTURE" | sha256sum)"
+check "many lines at once come out exactly as they do one at a time" "$all_at_once" "$one_at_a_time"
+check "…and a second pass over the output changes nothing" \
+      "$("$REDACT" < "$LINES_FIXTURE" | "$REDACT" | sha256sum)" "$all_at_once"
+check "…and the fixture is not empty, so the two rows above compared something" \
+      "$("$REDACT" < "$LINES_FIXTURE" | grep -c 'REDACTED')" "15"
+
+echo
+echo "=== the command itself ==="
+check "--rules lists $EXPECTED_RULES labels" "$("$REDACT" --rules | wc -l | tr -d ' ')" "$EXPECTED_RULES"
+check "…the same labels the scrub lists, since both read one table" \
+      "$("$REDACT" --rules | sha256sum)" "$("$SCRUB" --rules | sha256sum)"
+check "…with a shape among them, so two empty lists cannot agree" \
+      "$("$REDACT" --rules | grep -c -x -e 'github-token' -e 'by-name')" "2"
+check "--version names the command and a version" \
+      "$("$REDACT" --version | grep -c -E '^redact-secrets [0-9]+\.[0-9]+\.[0-9]+$')" "1"
+check "--help shows the usage line, and exits 0" \
+      "$("$REDACT" --help | head -n 1):$("$REDACT" --help >/dev/null 2>&1; echo $?)" \
+      "usage: redact-secrets [--shapes-only] < input:0"
+# The reader of the output leaves after one line. The filter must stop without
+# a traceback, as a command killed by SIGPIPE does.
+check "a reader that leaves early ends the filter quietly, with a broken pipe's status" \
+      "$(bash -c 'seq 1 200000 | "$0" 2>"$1" | head -n 1 >/dev/null; printf "%s:" "${PIPESTATUS[1]}"; wc -c <"$1" | tr -d " "' "$REDACT" "$T/stderr")" \
+      "141:0"
+# An interrupt while it waits for input: no traceback, and the status a shell
+# gives a command ended by one.
+INTERRUPT_STATUS=130
+check "an interrupt ends the filter quietly, with an interrupt's status" \
+      "$("$PY" -c 'import signal, subprocess, sys, time
+filter_process = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+time.sleep(1)
+filter_process.send_signal(signal.SIGINT)
+_, error_output = filter_process.communicate()
+print("%d:%d" % (filter_process.returncode, len(error_output)))' "$REDACT")" \
+      "$INTERRUPT_STATUS:0"
+ln -s "$REDACT" "$T/redact-link"
+check "it runs through a symlink, from another directory" \
+      "$(cd / && printf 'GH_TOKEN=abc\n' | "$T/redact-link")" "GH_TOKEN=<REDACTED:by-name>"
+# A module planted where an interpreter would look first: the working directory
+# and PYTHONPATH. The launcher runs isolated, so neither is on its path.
+mkdir -p "$T/planted"
+printf 'raise SystemExit("a planted module was imported")\n' > "$T/planted/re.py"
+cp "$T/planted/re.py" "$T/planted/secret_redaction.py"
+check "it imports nothing from the working directory or PYTHONPATH" \
+      "$(cd "$T/planted" && printf 'GH_TOKEN=abc\n' | PYTHONPATH="$T/planted" "$REDACT" 2>&1)" \
+      "GH_TOKEN=<REDACTED:by-name>"
+
+# --- the count this suite is documented as running ---------------------------
+# docs_claim pins the number the guide quotes to EXPECTED_ROWS. It greps for a
+# FIXED needle built from that number and never parses a count out of prose: a
+# pattern has to guess the shape of a sentence, and fails by matching nothing,
+# which reads exactly like a pass. Whitespace is squashed because the sentence
+# may wrap.
+docs_claim() {
+  local documented_file="$REPO/$1" needle="${2-}"
+  # The needle is mandatory. `tr` squashes the whole page onto one line, so an
+  # empty needle matches it once: the same answer a real match gives.
+  [[ -n "$needle" ]] || { printf 'no needle given'; return; }
+  [[ -r "$documented_file" ]] || { printf 'cannot read %s' "$1"; return; }
+  tr -s '[:space:]' ' ' <"$documented_file" | grep -c -F "$needle"
+}
+
+printf '\nthe count this suite is documented as running\n'
+check "docs/guide.md says $EXPECTED_ROWS checks" \
+      "$(docs_claim docs/guide.md "\`scripts/test-redact-secrets.sh\` ($EXPECTED_ROWS checks")" 1
+check "a documented file that cannot be read is not a pass" \
+      "$(docs_claim no/such/file.md "anything")" "cannot read no/such/file.md"
+check "an empty needle is not a pass either" "$(docs_claim docs/guide.md "")" "no needle given"
+
+echo
+printf '=== %d passed, %d failed ===\n' "$PASS" "$FAIL"
+if (( PASS + FAIL != EXPECTED_ROWS )); then
+  printf '\033[1;31m✗\033[0m row total: expected %d, ran %d — a check did not run\n' \
+    "$EXPECTED_ROWS" "$((PASS + FAIL))"
+  FAIL=$((FAIL + 1))
+fi
+(( FAIL == 0 ))

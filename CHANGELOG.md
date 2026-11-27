@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.1.0 - 2026-11-27
+
+The first release: a filter for what is about to be printed and a scrub for what is already on
+disk, on one table of shapes and names.
+
+### Added
+
+- **One rule table** (`src/secret_redaction/rules.py`), read by both tools: 15 credential
+  shapes and the rules that go by a name in capitals. Each shape is written for the two places
+  text is read, a pipe and a JSON string at rest, and both tools print the same 16 labels with
+  `--rules`.
+- **`redact-secrets`**, the filter. It streams a run of lines at a time and passes bytes that
+  are not UTF-8 unchanged. Beside the shapes it reads:
+  - `NAME=value` for a name in capitals, quoted or bare, wherever the name starts;
+  - a whole assignment inside quotes (`"NAME=a value"`), as an environment is printed as a
+    list of strings;
+  - a key in any letter case, where it is quoted (`"accessToken": "…"`) or opens its line
+    (`password = …`, `token: …`);
+  - entries separated by NUL, as `/proc/<pid>/environ` spells them;
+  - a private key across lines, whose body lines are dropped, with or without line numbers,
+    and in the old encrypted PEM format too.
+- **`--shapes-only`**, the shape rules without the name rules, for a gate over text at rest.
+- **`scrub-transcript-secrets`**, the scrub. It covers Claude Code's transcripts, prompt
+  history, pastes, checkpoints and job files, in `~/.claude` and in every config dir listed in
+  `~/.config/secret-redaction/config-dirs`.
+- **A rewrite built for a machine where sessions do not stop.** A file is rewritten in place,
+  and only if it has not changed since it was read; a file a session is appending to is skipped
+  and caught by the next run. What a session appends once the copy has landed is kept. A
+  `.jsonl` file whose scrubbed form would not parse is refused. One window stays open, and the
+  guide names it.
+- **No backup outlives its rewrite, and none is written over.** Each backup is shredded once
+  the rewrite is verified. A backup an interrupted run left is used to repair the file beside
+  it, or is kept with that file untouched when it does not explain it.
+- **A run that says what it did not look at.** A named root that does not exist, a list of
+  config dirs that cannot be used and a directory that cannot be listed are each an error or a
+  counted skip, never a quieter sweep.
+- **A record of files read clean**, keyed by a digest of the tool's own code, so that a nightly
+  run reads only what changed and any update reads everything again.
+- **`install.sh`**, with `--check`, `--arm`, `--disarm` and `--remove`. It links the two
+  commands and the scrub's systemd user units from the checkout, replaces nothing that is not
+  its own link, and arms the nightly timer only with `--arm`, after checking the unit's own
+  PATH for `python3` and `shred`.
+- **Three hermetic state tables**, for the filter, the scrub and the installer, each asserting
+  its own row total.

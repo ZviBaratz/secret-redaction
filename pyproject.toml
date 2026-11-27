@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "secret-redaction"
+dynamic = ["version"]
+description = "Keep credentials out of AI coding agents' transcripts: a pipe filter and an at-rest scrub on one rule table."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Zvi Baratz" }]
+# The standard library only, on any Python a maintained Linux still ships.
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["secrets", "redaction", "transcripts", "claude-code", "credentials"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Repository = "https://github.com/ZviBaratz/secret-redaction"
+Changelog = "https://github.com/ZviBaratz/secret-redaction/blob/main/CHANGELOG.md"
+
+[project.scripts]
+redact-secrets = "secret_redaction.stream_filter:run"
+scrub-transcript-secrets = "secret_redaction.scrub_cli:run"
+
+[tool.hatch.version]
+path = "src/secret_redaction/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/secret_redaction"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, bugbear, comprehensions, simplify, pyupgrade,
+# naming, and the checks for a too-broad or silent `except`.
+select = ["E", "W", "F", "I", "B", "C4", "SIM", "UP", "N", "BLE", "S110", "S112"]
+ignore = [
+    # `%` formatting is used throughout, for bytes patterns and for messages alike.
+    "UP031",
+]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+mypy_path = "src"
+files = ["src"]
+
+[tool.pyright]
+include = ["src"]
+extraPaths = ["src"]
+pythonVersion = "3.10"

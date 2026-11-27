@@ -1,0 +1,443 @@
+"""The rule table: what counts as a credential, and what replaces it.
+
+Both tools read this one table: the filter for a pipe (stream_filter) and the
+scrub for files at rest (at_rest). A shape or a name added here reaches both.
+Each tool then adds what its place needs: the filter also reads a key in any
+letter case, and the scrub leaves a value under VALUE_MIN_CHARS alone, because
+what it rewrites cannot be put back.
+
+TWO WAYS TO KNOW A CREDENTIAL, because either alone leaks:
+
+- by SHAPE: a prefix and a length no ordinary text has (`gho_...`,
+  `sk-ant-...`). A shape is found anywhere, bare in prose included.
+- by NAME: the value of a variable named like a credential (`...TOKEN=`,
+  `...SECRET=`, `..._PAT=`). Thirty-two hex characters are a secret after
+  `MESSAGING_TOKEN=` and a checksum everywhere else, so only the name can say.
+
+WHERE THE TEXT IS READ decides where a value ends, so a shape may be written
+twice (Place):
+
+- IN A PIPE whitespace is real, and a value ends at it.
+- AT REST, in a transcript, each line is a JSON record and the text sits
+  inside a JSON string. A newline there is the two characters backslash-n,
+  and a value ends at a quote or a backslash as well. A rule that ran on to
+  the next real space would swallow the rest of the record.
+
+A replacement is `<REDACTED:label>`. It holds no quote and no backslash, so a
+JSON string that held the credential is still a JSON string. A second pass
+over redacted text changes nothing: at rest no rule matches a marker, and in
+a pipe a rule that does writes the same marker back.
+"""
+
+from __future__ import annotations
+
+import enum
+import functools
+import re
+from typing import NamedTuple
+
+MARKER_PREFIX = b"<REDACTED:"
+MARKER_SUFFIX = b">"
+
+# The label every name rule replaces with. A shape's label names the shape.
+NAME_LABEL = "by-name"
+
+# The named groups a pattern uses for the text it keeps around the value.
+KEPT_BEFORE_GROUP = "before"
+KEPT_AFTER_GROUP = "after"
+
+
+def marker(label: str) -> bytes:
+    """Spell the replacement for a rule.
+
+    Parameters
+    ----------
+    label : str
+        The rule's label, such as `github-token`.
+
+    Returns
+    -------
+    bytes
+        `<REDACTED:label>`.
+    """
+    return MARKER_PREFIX + label.encode() + MARKER_SUFFIX
+
+
+NAME_MARKER = marker(NAME_LABEL)
+
+
+class Place(enum.Enum):
+    """Where text is read, which decides where a value ends."""
+
+    PIPE = "in a pipe"
+    AT_REST = "at rest"
+
+
+class Rule(NamedTuple):
+    """A compiled rule: its label, its pattern, and the template that replaces a match."""
+
+    label: str
+    pattern: re.Pattern[bytes]
+    replacement: bytes
+
+
+def compile_rule(label: str, pattern: bytes, flags: int = 0) -> Rule:
+    """Compile a pattern into a rule that keeps its `before` and `after` groups.
+
+    A pattern names what it keeps: `(?P<before>...)` stays in front of the
+    marker and `(?P<after>...)` behind it, so a redacted line still reads as
+    what it was. Everything else the pattern matches is the value.
+
+    Parameters
+    ----------
+    label : str
+        The rule's label, which goes into the marker.
+    pattern : bytes
+        The regular expression's source.
+    flags : int, optional
+        Flags for `re.compile`.
+
+    Returns
+    -------
+    Rule
+        The compiled rule.
+    """
+    compiled = re.compile(pattern, flags)
+    kept_before = rb"\g<%s>" % KEPT_BEFORE_GROUP.encode() if KEPT_BEFORE_GROUP in compiled.groupindex else b""
+    kept_after = rb"\g<%s>" % KEPT_AFTER_GROUP.encode() if KEPT_AFTER_GROUP in compiled.groupindex else b""
+    return Rule(label, compiled, kept_before + marker(label) + kept_after)
+
+
+class Shape(NamedTuple):
+    """One credential shape: its label, and its pattern in each place it is read."""
+
+    label: str
+    in_a_pipe: bytes
+    # None when the pattern is the same in both places.
+    at_rest: bytes | None = None
+
+    def pattern_for(self, place: Place) -> bytes:
+        """Give the pattern for a place.
+
+        Parameters
+        ----------
+        place : Place
+            Where the text is read.
+
+        Returns
+        -------
+        bytes
+            The regular expression's source.
+        """
+        if place is Place.AT_REST and self.at_rest is not None:
+            return self.at_rest
+        return self.in_a_pipe
+
+
+# Whitespace inside a line. A pipe's rules run over many lines at a time, so no
+# class in them may match a newline: a rule that did could join two lines.
+LINE_SPACE = rb"[ \t\r\f\v]"
+
+PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY-----"
+_BASE64_RUN = rb"[A-Za-z0-9+/=]+"
+# The arrow some file-reading tools print after a line number, as bytes.
+LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
+
+# A KEY INSIDE A JSON STRING, line by line. A key reaches a transcript the way
+# a tool printed it, so each of its lines may open with a line number (and the
+# tab or the arrow after it) or with indentation, and may end in `\r\n`. A
+# line counts as a key's only when base64 runs to its end: to an escaped line
+# end or quote, or to the end of the string. Words after a quoted header are
+# left alone, and so is a line number, whose digits are base64's too but end
+# at a tab or an arrow.
+_JSON_NEWLINE = rb"(?:\\r)?\\n"
+_JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
+_JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + rb"(?:[ ]|\\t)*"
+_JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|$)"
+
+# What may open a URL: a scheme of bounded length, so that a long run of
+# letters costs no more than its length.
+_URL_SCHEME = rb"[A-Za-z][A-Za-z0-9+.-]{0,31}://"
+
+# Longest and most specific first, so a broader pattern cannot take half of a
+# narrower one's match.
+#
+# Where a shape is written twice, the form at rest differs for one of three
+# reasons, each forced by the JSON string it sits in:
+#
+#  1. Whitespace between a key and its value is a space or a tab only. The
+#     scrub reads a block of many records at once, and a class that matched a
+#     newline would let a rule bridge two of them.
+#  2. A value's class also excludes `"` and `\`. In a pipe the whitespace that
+#     ends a value is real; inside a JSON string it is an escaped `\n`, and a
+#     rule that ran past the closing quote would mangle the record.
+#  3. A value's class also excludes `<`, so no rule matches its own marker and
+#     a second run counts nothing.
+#
+# saml-request and vpn-auth-challenge are not bearer credentials. A SAML
+# AuthnRequest names the identity provider, the service provider and the local
+# endpoint, which is what a phishing payload is built from; the AWS Client VPN
+# challenge (`CRV1:...`) carries a session identifier. Both appear bare in a
+# log line or a URL, so no name rule can reach them. `CRV1:` is the whole
+# anchor: clients differ in what they print in front of it.
+#
+# private-key differs most. In a pipe the header's line is cut after the
+# header, and the filter then drops the lines of base64 that follow
+# (stream_filter). At rest the same cut would run to the end of the JSON
+# record and take its closing quote, so there the body is matched as what a
+# key inside a JSON string is: lines of base64 after escaped newlines
+# (_JSON_KEY_LINE), up to the END marker, which is kept. At least one line is
+# required: without it a header quoted in prose would gain a marker.
+#
+# url-password takes any scheme. A database's address
+# (`postgres://app:password@host/db`) is the one credential in an environment
+# that no name rule reaches, and the user in front of the colon may be empty
+# (`redis://:password@host`).
+SHAPES: tuple[Shape, ...] = (
+    Shape("github-token", rb"gh[pousr]_[A-Za-z0-9]{30,}"),
+    Shape("github-pat", rb"github_pat_[A-Za-z0-9_]{20,}"),
+    Shape("anthropic-key", rb"sk-ant-[A-Za-z0-9_-]{20,}"),
+    Shape("slack-token", rb"xox[baprse]-[A-Za-z0-9-]{10,}"),
+    Shape("aws-access-key-id", rb"AKIA[0-9A-Z]{16}"),
+    Shape("aws-temp-key-id", rb"ASIA[0-9A-Z]{16}"),
+    Shape(
+        "aws-secret",
+        in_a_pipe=rb"(?P<before>aws_secret_access_key" + LINE_SPACE + rb"*=" + LINE_SPACE + rb"*)[A-Za-z0-9/+=]{30,}",
+        at_rest=rb"(?P<before>aws_secret_access_key[ \t]*=[ \t]*)[A-Za-z0-9/+=]{30,}",
+    ),
+    Shape("gitlab-pat", rb"glpat-[A-Za-z0-9_-]{20,}"),
+    Shape("notion-token", rb"ntn_[A-Za-z0-9]{40,}"),
+    Shape("linear-key", rb"lin_api_[A-Za-z0-9]{30,}"),
+    # The floor of 20 keeps a bare `SAMLRequest=` in prose as it is.
+    Shape("saml-request", rb"(?P<before>SAMLRequest=)[A-Za-z0-9%+/=_-]{20,}"),
+    Shape(
+        "vpn-auth-challenge",
+        in_a_pipe=rb'(?P<before>CRV1:)[^\s"<]+',
+        at_rest=rb'(?P<before>CRV1:)[^\s"\\<]+',
+    ),
+    Shape(
+        "bearer",
+        in_a_pipe=rb"(?P<before>[Bb]earer" + LINE_SPACE + rb"+)[A-Za-z0-9._~+/-]{20,}=*",
+        at_rest=rb"(?P<before>[Bb]earer[ \t]+)[A-Za-z0-9._~+/-]{20,}=*",
+    ),
+    Shape(
+        "private-key",
+        in_a_pipe=rb"(?P<before>" + PRIVATE_KEY_BEGIN + rb").*",
+        at_rest=(
+            rb"(?P<before>" + PRIVATE_KEY_BEGIN + rb")[ ]*(?:" + _JSON_KEY_LINE + rb")+"
+            rb"(?:" + _JSON_LINE_LEAD + rb"(?P<after>" + PRIVATE_KEY_END + rb"))?"
+        ),
+    ),
+    Shape(
+        "url-password",
+        in_a_pipe=rb"(?P<before>" + _URL_SCHEME + rb"[^:@\s/]*:)[^@\s/]+(?P<after>@)",
+        at_rest=rb"(?P<before>" + _URL_SCHEME + rb'[^:@/\s"\\]*:)[^@/\s"\\<]+(?P<after>@)',
+    ),
+)
+
+# The form of private-key for a file read as plain text, where a key is what a
+# key file holds: the BEGIN line, lines of base64, then the END line. Only a
+# whole key matches, its END line required, so a header quoted in prose with
+# words after it is left alone. The lines may be indented and end in spaces,
+# as in a YAML block scalar or a heredoc, and may each open with a line number,
+# as a tool prints a file. The BEGIN and END lines are kept and
+# the body becomes one line, indented as its first line was (a YAML block
+# would end at a line less indented), so a second run finds `<` where base64
+# must start and matches nothing. A key in the old encrypted PEM format
+# (Proc-Type and DEK-Info headers) does not match, in this form or the JSON
+# one: at rest its body stays, encrypted under its passphrase. The filter
+# drops it.
+_TEXT_LINE_LEAD = rb"[ \t]*(?:[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb"))?[ \t]*"
+TEXT_PRIVATE_KEY_PATTERN = (
+    rb"(?P<before>"
+    + PRIVATE_KEY_BEGIN
+    + rb"[ \t]*\r?\n"
+    + _TEXT_LINE_LEAD
+    + rb")"
+    + _BASE64_RUN
+    + rb"(?:[ \t]*\r?\n"
+    + _TEXT_LINE_LEAD
+    + _BASE64_RUN
+    + rb")*"
+    rb"(?=[ \t]*\r?\n" + _TEXT_LINE_LEAD + PRIVATE_KEY_END + rb")"
+)
+PRIVATE_KEY_LABEL = "private-key"
+
+
+@functools.cache
+def shape_rules(place: Place) -> tuple[Rule, ...]:
+    """Compile every shape for a place, in the table's order.
+
+    Parameters
+    ----------
+    place : Place
+        Where the text is read.
+
+    Returns
+    -------
+    tuple of Rule
+        One rule per shape.
+    """
+    return tuple(compile_rule(shape.label, shape.pattern_for(place)) for shape in SHAPES)
+
+
+@functools.cache
+def text_shape_rules() -> tuple[Rule, ...]:
+    """Compile the shapes for a file at rest that is read as plain text.
+
+    These are the shapes at rest, with the text form of private-key right
+    after the JSON one. The JSON form stays: a source file can hold a key with
+    escaped newlines inside a string literal, which only that form matches.
+
+    Returns
+    -------
+    tuple of Rule
+        The rules, in order.
+    """
+    rules: list[Rule] = []
+    for rule in shape_rules(Place.AT_REST):
+        rules.append(rule)
+        if rule.label == PRIVATE_KEY_LABEL:
+            rules.append(compile_rule(PRIVATE_KEY_LABEL, TEXT_PRIVATE_KEY_PATTERN))
+    return tuple(rules)
+
+
+# NAMES. A word in the variable's name, never a list of names: a list cannot
+# name what the next project calls its secret. The word may be the whole name
+# (`PASSWORD=`, `API_KEY=`) or follow a prefix (`DB_PASSWORD=`).
+#
+# The words are literals, so that a caller can look for one with a plain
+# substring test before it runs a name rule.
+CREDENTIAL_WORDS: tuple[bytes, ...] = (
+    b"TOKEN",
+    b"SECRET",
+    b"PASSWORD",
+    b"PASSWD",
+    b"API_KEY",
+    b"APIKEY",
+    b"CREDENTIAL",
+)
+PAT_WORD = b"PAT"
+# A NAME IS READ FROM THE START OF ITS RUN of name characters, and only when
+# that run ends in `=`. Both are settled before any word is looked for, which
+# keeps the cost in proportion to the text: a pattern that tried a name at
+# every capital would spend the square of the length of a run of capitals
+# (base64 of zero bytes, a hex dump) and never finish a large file. It also
+# means a name need not follow whitespace: it may follow a quote, an `=` or a
+# comma, or the `n` of an escaped newline.
+_NAME_RUN_START = rb"(?<![A-Z0-9_])(?=[A-Z0-9_]*=)"
+CREDENTIAL_NAME = _NAME_RUN_START + rb"[A-Z0-9_]*(?:" + b"|".join(CREDENTIAL_WORDS) + rb")[A-Z0-9_]*"
+# PAT is a rule of its own, and it must end the name. Inside the alternation
+# above, the trailing `[A-Z0-9_]*` would absorb what follows it, and
+# `SOME_PATH=`, `MY_PATHS=` and `COMPATIBLE=` would all be redacted. Requiring
+# PAT right before the `=` excludes all three. It follows an underscore, or is
+# the whole name, which read from the start of its run keeps `COMPAT=` out. A
+# redactor that mangles ordinary variables is one somebody takes out of the
+# pipeline.
+PAT_NAME = _NAME_RUN_START + rb"(?:[A-Z0-9_]*_)?" + PAT_WORD
+CREDENTIAL_NAMES: tuple[bytes, ...] = (CREDENTIAL_NAME, PAT_NAME)
+
+# The same names in any letter case, with the separators a key in JSON, YAML,
+# TOML or an ini file may hold (`apiKey`, `client-secret`, `aws.secret.key`). A
+# key is only ever read right after its opening quote or at the start of its
+# line, so a PAT that is the whole key needs no look behind it.
+KEY_WORDS: tuple[bytes, ...] = (*CREDENTIAL_WORDS, b"API-KEY")
+KEY_NAME = (
+    rb"(?i:(?:[A-Z][A-Z0-9_.-]*)?(?:" + b"|".join(KEY_WORDS) + rb")[A-Z0-9_.-]*"
+    rb"|(?:[A-Z][A-Z0-9_.-]*[_-])?" + PAT_WORD + rb")"
+)
+
+# A value shorter than this is not a credential, whatever its name suggests:
+# `TOKENIZERS_PARALLELISM=false`, `MAX_TOKENS=4096`. Counted in units: a
+# character, or one escape.
+VALUE_MIN_CHARS = 8
+
+
+class QuoteForm(NamedTuple):
+    """One way a value can be quoted: the quote as the text spells it, and what may stand inside."""
+
+    mark: bytes
+    # A pattern for one unit of the value: a character, or an escape the
+    # quoting allows. VALUE_MIN_CHARS counts units.
+    value_unit: bytes
+    # Nothing expands inside it, as in a shell's single quotes, so a `$` there
+    # opens literal text and not a variable (OPENS_LITERAL_TEXT).
+    is_literal: bool
+
+
+# Inside a JSON string an unescaped `"` ENDS the string, so it is never a
+# value's quote there: `["MY_TOKEN=",12345678901,"x"]` would otherwise read the
+# JSON between two strings as a value. A JSON string escapes every `"` and `\`
+# it holds, so a value is read in units: a character that is neither, or an
+# escape pair. Never `\"`, which ends the value, and never `\n` or `\r`, which
+# end the line the value must close on. Pairs keep the reading aligned, so
+# `\\"` at a string's end (an escaped backslash, then the end) is never read
+# as a closing `\"`.
+ESCAPED_DOUBLE_QUOTE = QuoteForm(rb"\"", rb'(?:[^"\\\n]|\\[^"nr\n])', is_literal=False)
+JSON_SINGLE_QUOTE = QuoteForm(b"'", rb"(?:[^'\"\\\n]|\\[^\"nr\n])", is_literal=True)
+# In a text file the quotes are real ones. Inside double quotes a backslash
+# escapes the next character, an inner \" among them. Inside single quotes
+# nothing is escaped, and '\'' is the shell's way to put a ' inside.
+TEXT_DOUBLE_QUOTE = QuoteForm(b'"', rb'(?:[^"\\\n]|\\[^\n])', is_literal=False)
+TEXT_SINGLE_QUOTE = QuoteForm(b"'", rb"(?:[^'\n]|'\\'')", is_literal=True)
+JSON_QUOTE_FORMS = (ESCAPED_DOUBLE_QUOTE, JSON_SINGLE_QUOTE)
+# The escaped form is in a text file too: a JSON file, or a string literal in source.
+TEXT_QUOTE_FORMS = (ESCAPED_DOUBLE_QUOTE, TEXT_DOUBLE_QUOTE, TEXT_SINGLE_QUOTE)
+
+# A value already redacted, a shell variable, or documentation filler. Left
+# alone, so that a second pass changes nothing and a shell variable after the
+# name stays readable.
+_PLACEHOLDER_STARTS = rb"<|\$|\*|x{3,}|your[-_]|REDACTED|\.\.\.|&lt;|%"
+PLACEHOLDER = re.compile(rb"^(" + _PLACEHOLDER_STARTS + rb")", re.I)
+# Inside single quotes nothing expands, so these openers are literal text, and
+# a generated password can open with any of them. A marker is still left
+# alone, and so is a value with whitespace in it: `'${{ secrets.X }}'` or
+# `'<your token>'` is a template or filler.
+OPENS_LITERAL_TEXT = re.compile(rb"^(?:[$*%]|<(?!REDACTED:))")
+HOLDS_WHITESPACE = re.compile(rb"\s")
+# In a file that may be written back over working code, a value that opens
+# with a bracket is code too: a regex class in a grep, a template, a call.
+# Elsewhere it is still replaced: a generated password can open with a
+# bracket, and a log is never written back.
+IN_USE_PLACEHOLDER = re.compile(rb"^(" + _PLACEHOLDER_STARTS + rb"|\[|\{|\()", re.I)
+
+
+def is_placeholder(value: bytes, quote_form: QuoteForm | None, placeholder: re.Pattern[bytes]) -> bool:
+    """Tell whether a named value is a placeholder: a variable, a marker, filler, or code.
+
+    Inside quotes where nothing expands, a value opening with `$`, `*`, `%` or
+    `<` and holding no whitespace is literal text, never a placeholder.
+
+    Parameters
+    ----------
+    value : bytes
+        The value, without its quotes.
+    quote_form : QuoteForm or None
+        The quote around the value; None for a bare value.
+    placeholder : re.Pattern of bytes
+        PLACEHOLDER, or IN_USE_PLACEHOLDER for a file that may be written back.
+
+    Returns
+    -------
+    bool
+        True when the value is left as it is.
+    """
+    is_literal_quote = quote_form is not None and quote_form.is_literal
+    if is_literal_quote and OPENS_LITERAL_TEXT.match(value) and not HOLDS_WHITESPACE.search(value):
+        return False
+    return placeholder.match(value) is not None
+
+
+def rule_labels() -> list[str]:
+    """List every label a redaction can carry, sorted. What `--rules` prints.
+
+    Derived from the table, never from a second list, so a rule cannot exist
+    without being advertised.
+
+    Returns
+    -------
+    list of str
+        The shape labels and the name rules' label.
+    """
+    return sorted({shape.label for shape in SHAPES} | {NAME_LABEL})

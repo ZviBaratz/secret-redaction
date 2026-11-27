@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  workflow_dispatch:  # Allow manual triggering
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only for every job, written here rather than left to the repository's
+# default, so the file says what its token can do. A job that needs more grants
+# it itself.
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Every file with a shell shebang: the installer and the state tables.
+      - name: Run ShellCheck on all shell scripts
+        run: |
+          scripts=$(git ls-files -z | xargs -0 grep -l -E '^#!/(usr/bin/env (ba)?sh|bin/(ba)?sh)' 2>/dev/null || true)
+
+          # This repository always has shell scripts, so finding none means the
+          # search broke, and a lint over nothing must not read as a pass.
+          if [ -n "$scripts" ]; then
+            echo "Checking scripts: $scripts"
+            echo "$scripts" | xargs shellcheck -x
+          else
+            echo "::error title=ShellCheck::no shell scripts found to check"
+            exit 1
+          fi
+
+  # Every hook in .pre-commit-config.yaml, over every file, so a pull request
+  # meets the hooks a local commit does: ruff, mypy, shellcheck, gitleaks and
+  # the row-total guard among them. A hook that fails, or that changes a file,
+  # makes pre-commit exit non-zero, and so the step and the job fail.
+  pre-commit:
+    name: Pre-commit Hooks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install pre-commit
+        run: pip install pre-commit
+
+      - name: Run pre-commit on all files
+        run: pre-commit run --all-files --show-diff-on-failure
+
+  gitleaks:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    # On a pull request the action lists the PR's commits through the API, which
+    # needs pull-requests: read. Nothing here writes, so the comments the action
+    # would post on a finding are off: a finding fails the job.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for gitleaks
+
+      # A repository on a personal account needs no GITLEAKS_LICENSE.
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: false
+
+  # The tools need only the standard library, so each table runs on the oldest
+  # Python they support and on the newest, straight from the checkout.
+  state-tables:
+    name: State Tables (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.x']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Each table runs even when an earlier one failed, so one red table hides no other's rows.
+      - name: Run the filter's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-redact-secrets.sh
+
+      - name: Run the scrub's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-scrub-transcript-secrets.sh
+
+      - name: Run the installer's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-install.sh
+
+      - name: Run the row-total guard's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-state-table-totals.sh
+
+      - name: Run the bounded shellcheck's state table
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-shellcheck-bounded.sh
+
+  # The package as an installer would build it: the two commands must run from
+  # an installed wheel, not only from the checkout's launchers.
+  package:
+    name: Installed Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install the package
+        run: pip install .
+
+      # A smoke test of each installed command. The state tables run against the
+      # checkout's launchers, which start the interpreter isolated; an installed
+      # entry point does not, so the tables' isolation row is not theirs to pass.
+      - name: Check that the installed filter redacts
+        run: |
+          redact-secrets --version
+          test "$(printf 'DB_PASSWORD=hunter2\n' | redact-secrets)" = 'DB_PASSWORD=<REDACTED:by-name>'
+
+      - name: Check that the installed scrub runs
+        run: |
+          scrub-transcript-secrets --version
+          test "$(scrub-transcript-secrets --rules | wc -l)" -eq 16
