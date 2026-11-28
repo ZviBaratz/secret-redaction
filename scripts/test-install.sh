@@ -29,7 +29,7 @@ fatal() { printf '\033[1;31mFATAL\033[0m: %s\n' "$*" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || fatal "python3 is required to run this suite"
 [[ -r "$INSTALL" ]] || fatal "not readable: $INSTALL"
 
-EXPECTED_ROWS=47
+EXPECTED_ROWS=48
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
 trap 'rm -rf "$T"' EXIT
@@ -276,6 +276,40 @@ check "...and links nothing" "$(links_into "$REPO")" "0"
 UNIT_FILE="$REPO/systemd/scrub-transcript-secrets.service"
 check "the unit's two conditions are alternatives: a config dir or a list of them is enough" \
       "$(grep -c '^ConditionPathExists=|' "$UNIT_FILE"):$(grep -c '^ConditionPathExists=[^|]' "$UNIT_FILE")" "2:0"
+
+# A full read happens after every update of the tool, and the cap kills a run that outlasts it.
+# Measured on a real corpus of 14,815 files, at the unit's own niceness: 32 min 32 s. The cap
+# has to leave several times that, or the first run after an update never finishes in one go.
+FULL_READ_ROOM_SECONDS=7200
+
+# The unit's TimeoutStartSec in seconds. A value in a form this does not know, or no such line,
+# prints words and not a number, so the row below fails on it and cannot pass by accident.
+start_timeout_seconds() {
+  local unit_file="$1" timeout_value
+  timeout_value="$(sed -n 's/^TimeoutStartSec=//p' "$unit_file")"
+  if [[ "$timeout_value" =~ ^([0-9]+)(h|min|s)?$ ]]; then
+    case "${BASH_REMATCH[2]}" in
+      h)   echo $(( BASH_REMATCH[1] * 3600 )) ;;
+      min) echo $(( BASH_REMATCH[1] * 60 )) ;;
+      *)   echo "${BASH_REMATCH[1]}" ;;
+    esac
+  else
+    printf 'cannot read %s' "${timeout_value:-a TimeoutStartSec line}"
+  fi
+}
+
+# Whether a number of seconds, as start_timeout_seconds prints it, leaves that room.
+room_for_a_full_read() {
+  local timeout_seconds="$1"
+  if [[ "$timeout_seconds" =~ ^[0-9]+$ ]] && (( timeout_seconds >= FULL_READ_ROOM_SECONDS )); then
+    echo "room"
+  else
+    echo "no room: $timeout_seconds"
+  fi
+}
+
+check "the unit's start timeout leaves room for a full read: $FULL_READ_ROOM_SECONDS s or more" \
+      "$(room_for_a_full_read "$(start_timeout_seconds "$UNIT_FILE")")" "room"
 
 # --- the count this suite is documented as running ---------------------------
 # A FIXED needle built from EXPECTED_ROWS, never a count parsed out of prose: a

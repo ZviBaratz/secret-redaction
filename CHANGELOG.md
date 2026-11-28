@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.1 - 2026-11-29
+
+### Fixed
+
+- **The scrub's unit gave a run 30 minutes, and a full read can take longer.** A full read
+  happens after every update of the tool. On a history of 14,815 files it took 32 min 32 s
+  at the unit's priority. A run the cap kills keeps its record, so nothing is lost, but the
+  unit fails and the read takes another night. `TimeoutStartSec` is now 3 h, and a row in
+  `scripts/test-install.sh` holds it to two hours or more (48 checks, from 47).
+
 ## 0.1.0 - 2026-11-27
 
 The first release: a filter for what is about to be printed and a scrub for what is already on

@@ -396,7 +396,7 @@ pins, run against the commands as a user runs them. Each asserts its own row tot
 
 - `scripts/test-redact-secrets.sh` (158 checks): the filter.
 - `scripts/test-scrub-transcript-secrets.sh` (258 checks): the scrub.
-- `scripts/test-install.sh` (47 checks): `install.sh`.
+- `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
 own secret scan stays quiet over its test data; the few literal values are plain words. No
