@@ -148,13 +148,18 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # a tool printed it, so each of its lines may open with a line number (and the
 # tab or the arrow after it) or with indentation, and may end in `\r\n`. A
 # line counts as a key's only when base64 runs to its end: to an escaped line
-# end or quote, or to the end of the string. Words after a quoted header are
-# left alone, and so is a line number, whose digits are base64's too but end
-# at a tab or an arrow.
+# end or quote, or to where its real line ends, with a `\r` there or without.
+# Words after a quoted header are left alone, and so is a line number, whose
+# digits are base64's too but end at a tab or an arrow.
+#
+# The real line's end is `$` read for every line (`(?m:$)`). A bare `$` is the
+# end of the text the pattern was handed, which is a block of the file: a key
+# cut off after a line of base64 would be replaced as the last line of its
+# block and left anywhere else.
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
 _JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
 _JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + rb"(?:[ ]|\\t)*"
-_JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|$)"
+_JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|\r?(?m:$))"
 
 # What may open a URL: a scheme of bounded length, so that a long run of
 # letters costs no more than its length. It is one first character, up to

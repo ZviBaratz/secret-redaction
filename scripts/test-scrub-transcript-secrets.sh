@@ -102,7 +102,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=275
+EXPECTED_ROWS=279
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1651,6 +1651,28 @@ printf 'KEY = "%s\\n%s\\n%s\\n"\n' "$PEMHDR" "$PEMB64" "$PEMFTR" > "$TX/fixture.
 run_text --apply >/dev/null
 check "a key with escaped newlines in a source file is replaced too" \
       "$(grep -cF -- "$PEMB64" "$TX/fixture.py")" "0"
+
+# A key written that way may end where its line does: a value cut off after a
+# line of base64, with no closing quote. Whether it is replaced must not depend
+# on what comes after it in the file. A pattern that takes "the end" for the end
+# of the text it was handed sees the end of a block of about 1 MiB: the key was
+# replaced as the last line of its block, and left anywhere else.
+fresh_text
+printf 'KEY=%s\\n%s\n' "$PEMHDR" "$PEMB64" > "$TX/cut-off-last.env"
+printf 'KEY=%s\\n%s\nMODE=production\n' "$PEMHDR" "$PEMB64" > "$TX/cut-off-then-a-line.env"
+printf 'KEY=%s\\n%s\r\nMODE=production\r\n' "$PEMHDR" "$PEMB64" > "$TX/cut-off-crlf.env"
+run_text --apply >/dev/null
+check "a key with escaped newlines that ends where its line does is replaced as a file's last line" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-last.env"):$(grep -c 'REDACTED:private-key' "$TX/cut-off-last.env")" "0:1"
+check "...and with a line after it, which stays as it was" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-then-a-line.env"):$(grep -cx 'MODE=production' "$TX/cut-off-then-a-line.env")" "0:1"
+check "...and on a line ending in \\r\\n, which keeps its line end" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-crlf.env"):$(grep -c $'REDACTED:private-key>\r$' "$TX/cut-off-crlf.env"):$(grep -c $'^MODE=production\r$' "$TX/cut-off-crlf.env")" "0:1:1"
+cp "$TX/cut-off-then-a-line.env" "$T/cut-off.expected"
+forget_record
+run_text --apply >/dev/null
+check "...and a second run leaves it as the first did, and counts nothing" \
+      "$(same_or_differs "$TX/cut-off-then-a-line.env" "$T/cut-off.expected"):$(read_and_replaced)" "same:scanned=3 replacements=0"
 
 # Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
 # the key's first line 76 bytes before the first cut, so its body falls in the

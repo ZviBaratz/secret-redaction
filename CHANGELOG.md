@@ -16,13 +16,23 @@ All notable changes to this project are documented here. The format follows
   pattern (`src/secret_redaction/anchored.py`). No pattern changed. The assignment-line rules
   of a file in use (`file-history/`, `jobs/`) are still run over the whole block.
 
+### Fixed
+
+- **A private key written with escaped newlines, cut off after a line of base64, was replaced
+  only as the last line of its block.** Such a key ends where its line does, with no closing
+  quote: a value in an `.env` file, say. The rule took "the end" for the end of the text it was
+  handed, which is a block of about 1 MiB, so the key was replaced when its line happened to be
+  the last of a block and left on disk anywhere else. A key's line now ends where its real line
+  does, wherever that is and with a `\r` there or without. Four rows hold it; the scrub's table
+  is at 279 checks, from 258.
+
 ### Added
 
 - **`scripts/compare-searches.py`**, which scrubs every block of the files it is given both
   ways, by the scrub's search and by every rule over the whole block, and says whether the two
   gave the same bytes and counts and what each cost. `--discover` runs it over every file the
   scrub would read. It writes nothing and prints no content of a file.
-- **17 rows in `scripts/test-scrub-transcript-secrets.sh`** (275 checks, from 258). The search
+- **17 rows in `scripts/test-scrub-transcript-secrets.sh`** for the search. It
   takes under half the plain one's time on ordinary text and on base64, and gives the same
   bytes and counts on hard cases in each way a file is read. It reads a scheme at its longest
   and a name of 700 characters, costs time in proportion to the text on a megabyte of one
