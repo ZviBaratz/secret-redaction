@@ -31,7 +31,7 @@ All notable changes to this project are documented here. The format follows
   name taken once. The names matched are the same: about 530,000 generated texts give the same
   output from the old patterns and the new, through the filter and through the scrub's three
   ways of reading a file. Both megabytes now pass in under a second, and a row in each table
-  holds that (161 checks for the filter, from 158). `rules.CREDENTIAL_NAME` and
+  holds that (162 checks for the filter in all, from 158). `rules.CREDENTIAL_NAME` and
   `rules.KEY_NAME` changed.
 - **A private key written with escaped newlines, cut off after a line of base64, was replaced
   only as the last line of its block.** Such a key ends where its line does, with no closing

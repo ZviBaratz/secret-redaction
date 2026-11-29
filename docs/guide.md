@@ -248,7 +248,11 @@ Knowingly accepted:
 - a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
   replaced. Exempting values that start with `/` would exempt base64 secrets too;
 - one word alone on the line under a private key's header is taken for the key's body. A
-  header followed by a line of several words is left alone.
+  header followed by a line of several words is left alone;
+- a pattern under the bare name `PAT` (`PAT='^v[0-9]+'`) is replaced, in a transcript and in a
+  checkpoint alike. To a shell script the name is as often a pattern as a personal access
+  token, and only the value could say which. A token read with a `$`, a `*` or a `|` beside it
+  cannot be told from a pattern, so leaving patterns alone would leave such a token on disk.
 
 ### What the scrub is known to leave
 
@@ -414,7 +418,7 @@ but credential words the search is the slower of the two, by up to about four ti
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (161 checks): the filter.
+- `scripts/test-redact-secrets.sh` (162 checks): the filter.
 - `scripts/test-scrub-transcript-secrets.sh` (283 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 

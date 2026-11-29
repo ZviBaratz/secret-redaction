@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=161
+EXPECTED_ROWS=162
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -384,6 +384,10 @@ check "a quoted placeholder" \
 check "a key that only opens a sentence" \
       "$(red 'Password: must be changed every ninety days')" 'Password: must be changed every ninety days'
 check "a key that ends in pat without being one" "$(red "compat: $HEX32")" "compat: $HEX32"
+# A key is one because of a word it holds itself. A credential's word further
+# along the line makes no key of the word that opens it.
+check "a key with a credential's word later on its line" \
+      "$(red "note: $HEX32 is the token")" "note: $HEX32 is the token"
 check "--shapes-only applies no key rule" \
       "$(shapes_only "{\"accessToken\": \"$HEX32\"}")" "{\"accessToken\": \"$HEX32\"}"
 # Pinned, so that the scope is known: a key in lower case is read only where it
