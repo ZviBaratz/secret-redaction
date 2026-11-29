@@ -378,6 +378,12 @@ PAT_WORD = b"PAT"
 # before a value no rule takes, would cost the square of its length. The names
 # matched are the same either way: a name always runs to its `=`, so it is its
 # whole run, and all the word decides is whether there is a name at all.
+#
+# That rests on two things outside this pattern. Every rule that uses it puts
+# an `=` right after it, which no name holds (at_rest, stream_filter). And
+# every word is made of name characters, so the lookahead cannot find one past
+# the name's end. A rule that followed a name with a name character, or a word
+# with another character in it, would need the argument made again.
 NAME_CHAR = rb"[A-Z0-9_]"
 _NAME_RUN_START = rb"(?<!" + NAME_CHAR + rb")(?=" + NAME_CHAR + rb"*=)"
 _HOLDS_A_CREDENTIAL_WORD = rb"(?=" + NAME_CHAR + rb"*(?:" + b"|".join(CREDENTIAL_WORDS) + rb"))"
@@ -405,7 +411,10 @@ CREDENTIAL_NAME_WORDS: tuple[tuple[bytes, ...], ...] = (CREDENTIAL_WORDS, (PAT_W
 #
 # A key that holds a word opens with a letter and is its whole run of key
 # characters, up to the quote or the separator that ends it. The word is
-# looked for in a lookahead, as in CREDENTIAL_NAME and for the same reason.
+# looked for in a lookahead, as in CREDENTIAL_NAME and for the same reason,
+# and on the same two conditions: every rule that uses a key follows it with a
+# quote, the backslash of an escaped one, a blank, `:` or `=`, none of them a
+# key character (stream_filter), and every word is made of key characters.
 KEY_WORDS: tuple[bytes, ...] = (*CREDENTIAL_WORDS, b"API-KEY")
 _KEY_CHAR = rb"[A-Z0-9_.-]"
 _HOLDS_A_KEY_WORD = rb"(?=" + _KEY_CHAR + rb"*(?:" + b"|".join(KEY_WORDS) + rb"))"

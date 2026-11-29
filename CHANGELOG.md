@@ -44,7 +44,7 @@ All notable changes to this project are documented here. The format follows
   tools use). What matches is the same: about 1.2 million generated texts of key lines give
   the same output from the old lead and the new, through the filter and through the scrub's
   three ways of reading a file. Rows in each table hold the cost to seconds, and a lead with
-  blanks after its line number (285 checks for the scrub in all, 165 for the filter).
+  blanks after its line number.
 - **A private key written with escaped newlines, cut off after a line of base64, was replaced
   only as the last line of its block.** Such a key ends where its line does, with no closing
   quote: a value in an `.env` file, say. The rule took "the end" for the end of the text it was
@@ -59,14 +59,16 @@ All notable changes to this project are documented here. The format follows
 - **`scripts/compare-searches.py`**, which scrubs every block of the files it is given both
   ways, by the scrub's search and by every rule over the whole block, and says whether the two
   gave the same bytes and counts and what each cost. `--discover` runs it over every file the
-  scrub would read. It writes nothing and prints no content of a file, and having read no file
-  it exits 2, never 0.
-- **20 rows in `scripts/test-scrub-transcript-secrets.sh`** for the search and its
-  comparison. The search takes under half the plain one's time on ordinary
-  text and on base64, and gives the same bytes and counts on hard cases in each way a file is
-  read. It reads a scheme at its longest and a name of 700 characters, adds no cost of its own
-  on a megabyte of one fixed string after another, and always moves on from where it last
-  looked.
+  scrub would read. It writes nothing and prints no content of a file, and having read no
+  block (its files unreadable, or empty) it exits 2, never 0.
+- **Rows for the search and its comparison** in `scripts/test-scrub-transcript-secrets.sh`.
+  The search takes under half the plain one's time on ordinary text and on base64, and gives
+  the same bytes and counts on hard cases in each way a file is read. It reads a scheme at its
+  longest and a name of 700 characters, adds no cost of its own on a megabyte of one fixed
+  string after another, and always moves on from where it last looked. The comparison is held
+  to reporting a difference when there is one: a copy of the package with a broken anchor must
+  make it say so. With the rows for the fixes above, the scrub's table is at 288 checks, from
+  258, and the filter's at 167, from 158.
 
 ## 0.1.1 - 2026-11-29
 

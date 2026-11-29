@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=165
+EXPECTED_ROWS=167
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -364,7 +364,8 @@ check "a key in capitals followed by a colon" "$(red "DB_PASSWORD: $HEX32")" "DB
 check "a key that is the whole of a credential's word" "$(red "pat: $HEX32")" "pat: <REDACTED:by-name>"
 # One row per word a key may hold, in the letter case and with the separators
 # keys use.
-for key in auth_token client_secret db_password mysql_passwd x_api_key stripeApiKey x-api-key gcp_credentials; do
+for key in auth_token client_secret db_password mysql_passwd x_api_key stripeApiKey x-api-key gcp_credentials \
+           spring.datasource.password aws.secret.key; do
     check "a key holding its word: $key" "$(red "$key: $HEX32")" "$key: <REDACTED:by-name>"
 done
 

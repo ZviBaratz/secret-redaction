@@ -24,11 +24,12 @@ Prints one line of `name=value` fields:
 
 Exit codes:
     0  the two searches gave the same bytes and counts in every block read, and
-       at least one file was read to its end.
+       at least one block was read.
     1  a block differed.
-    2  could not run: no file was named or found, none could be read, or the
-       list of config dirs cannot be used. Never a pass: "the same" and "I
-       could not look" must not be the same answer.
+    2  could not run: no file was named or found, no block could be read (the
+       files were unreadable, or empty), or the list of config dirs cannot be
+       used. Never a pass: "the same" and "I could not look" must not be the
+       same answer.
 """
 
 from __future__ import annotations
@@ -283,8 +284,8 @@ def main(arguments: list[str]) -> int:
     )
     if comparison.differing_blocks:
         return EXIT_DIFFERS
-    if comparison.files == 0:
-        sys.stderr.write("%s: no file could be read -- nothing was compared\n" % PROGRAM)
+    if comparison.blocks == 0:
+        sys.stderr.write("%s: no block could be read -- nothing was compared\n" % PROGRAM)
         return EXIT_COULD_NOT_RUN
     return EXIT_SAME
 

@@ -38,9 +38,11 @@
 #                "Not read" is seen from outside: the recorded files are made
 #                unreadable, so a run that opened one would say SKIP.
 #   the search   a costly rule is tried only where a fixed string says it could
-#                match, which must be quicker than trying it at every byte, give
-#                the same bytes and counts, and cost time in proportion to the
-#                text. scripts/compare-searches.py scrubs a block both ways.
+#                match, which must take under half the time of trying it at
+#                every byte on ordinary text, give the same bytes and counts,
+#                and add no cost of its own. scripts/compare-searches.py scrubs
+#                a block both ways, and must never say "the same" for "I could
+#                not look".
 #   contract     exit codes, the audit line, and nested roots.
 #   more places  prompt history, pastes, checkpoints and jobs: a root that is
 #                one file, a root read as text (a private key across real
@@ -102,7 +104,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=285
+EXPECTED_ROWS=288
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1387,6 +1389,13 @@ PY
 timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --dry-run >/dev/null 2>&1
 check "...and so is a megabyte of credential words that ends in an assignment with no value to take" "$?" "0"
+# The same text in a plain text file, where a name rule reads real quotes too.
+fresh_text
+"$PY" -c 'import json, sys
+sys.stdout.write(json.load(open(sys.argv[1]))["message"]["content"] + "\n")' "$ROOT/proj/s.jsonl" > "$TX/runs-of-words.txt"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "...and so is the same megabyte in a text file" "$?" "0"
 
 # Whatever an anchor says, the search goes on from past the place its gate
 # matched. A gate that matched nothing, and an anchor that asked to look again
@@ -1412,6 +1421,29 @@ check "a search moves on from a gate that matched nothing, and ends" "$?" "0"
 # search is held against before it is trusted with a real history.
 "$PY" -I -S "$COMPARE" "$T/no-such-file.jsonl" >/dev/null 2>&1
 check "a comparison that could read no file is COULD NOT RUN (2), never 'the same'" "$?" "2"
+: > "$T/empty.jsonl"
+"$PY" -I -S "$COMPARE" "$T/empty.jsonl" >/dev/null 2>&1
+check "...and so is one whose only file is empty: it read no block" "$?" "2"
+# A comparison that never counted a difference would pass every row above. A
+# copy of the package whose name anchor tries a name at its word, and not at
+# the start of its run, misses a name with a prefix: the copy's own comparison
+# must say so, name the file, and exit 1.
+mkdir -p "$T/broken-search/scripts" || fatal "cannot create the broken copy's directory"
+cp -R "$PACKAGE_SOURCE" "$T/broken-search/src" || fatal "could not copy the package"
+cp "$COMPARE" "$T/broken-search/scripts/" || fatal "could not copy the comparison"
+"$PY" - "$T/broken-search/src/secret_redaction/anchored.py" <<'PY' || fatal "could not break the copy's name anchor"
+import pathlib, sys
+anchor = pathlib.Path(sys.argv[1])
+source = anchor.read_text()
+tried_at_the_runs_start = "    return run_start(data, word_start, _NAME_CHAR_BYTES, last_replacement_end)\n"
+if source.count(tried_at_the_runs_start) != 1:
+    sys.exit("the line that finds a name's start is not there once")
+anchor.write_text(source.replace(tried_at_the_runs_start, "    return word_start\n"))
+PY
+line "env\\nMY_TOKEN=$SHAPELESS\\nend" > "$T/a-name-with-a-prefix.jsonl"
+OUT="$("$PY" -I -S -B "$T/broken-search/scripts/compare-searches.py" "$T/a-name-with-a-prefix.jsonl" 2>&1)"; RC_DIFFERS=$?
+check "a comparison of a search that misses a name says DIFFERS, names the file, counts the block and exits 1" \
+      "$(grep -c '^DIFFERS .*a-name-with-a-prefix.jsonl' <<<"$OUT"):$(tail -n 1 <<<"$OUT" | field differing_blocks):$RC_DIFFERS" "1:1:1"
 COMPARED="$(compared "$SEARCH_DIR/hard.jsonl" "$T/no-such-file.jsonl")"
 check "...and one that could read some says how many it could not" \
       "$(field files <<<"$COMPARED"):$(field unreadable <<<"$COMPARED"):$(field differing_blocks <<<"$COMPARED")" "1:1:0"

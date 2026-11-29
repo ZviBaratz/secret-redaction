@@ -424,8 +424,8 @@ credential words the search is the slower of the two, by up to about four times.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (165 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (285 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (167 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (288 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
