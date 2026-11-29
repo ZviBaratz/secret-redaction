@@ -171,11 +171,12 @@ URL_SCHEME_END = b"://"
 _URL_SCHEME = (
     URL_SCHEME_FIRST_CHAR + URL_SCHEME_LATER_CHAR + b"{0,%d}" % URL_SCHEME_MAX_LATER_CHARS + re.escape(URL_SCHEME_END)
 )
-# What follows a scheme in url-password at rest: the user with its colon, then
-# the password. The rule and URL_PASSWORD_ENDING_AT_REST are both built from
-# these, so neither can change without the other.
+# What follows a scheme in url-password at rest: the user with its colon, the
+# password, and the `@` that ends it. The rule and URL_PASSWORD_ENDING_AT_REST
+# are both built from these, so neither can change without the other.
 _URL_USER_AT_REST = rb'[^:@/\s"\\]*:'
 _URL_PASSWORD_AT_REST = rb'[^@/\s"\\<]+'
+_URL_PASSWORD_END = rb"@"
 # The label of the one shape that reads a URL.
 URL_SHAPE_LABEL = "url-password"
 # THE ENDING of url-password at rest, from the scheme's `://` on. Every match
@@ -183,7 +184,7 @@ URL_SHAPE_LABEL = "url-password"
 # search can go from one `://` to the next and try the rule only there
 # (anchored). The rule itself starts with a class, any letter, and run over a
 # block it makes the regex engine try a match at every byte.
-URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _URL_PASSWORD_AT_REST + rb"@"
+URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _URL_PASSWORD_AT_REST + _URL_PASSWORD_END
 
 # Longest and most specific first, so a broader pattern cannot take half of a
 # narrower one's match.
@@ -257,7 +258,16 @@ SHAPES: tuple[Shape, ...] = (
     Shape(
         URL_SHAPE_LABEL,
         in_a_pipe=rb"(?P<before>" + _URL_SCHEME + rb"[^:@\s/]*:)[^@\s/]+(?P<after>@)",
-        at_rest=(rb"(?P<before>" + _URL_SCHEME + _URL_USER_AT_REST + rb")" + _URL_PASSWORD_AT_REST + rb"(?P<after>@)"),
+        at_rest=(
+            rb"(?P<before>"
+            + _URL_SCHEME
+            + _URL_USER_AT_REST
+            + rb")"
+            + _URL_PASSWORD_AT_REST
+            + rb"(?P<after>"
+            + _URL_PASSWORD_END
+            + rb")"
+        ),
     ),
 )
 

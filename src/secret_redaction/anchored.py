@@ -34,12 +34,18 @@ definition of what a rule replaces:
     the last replacement is tried. So the matches are found in the order the
     engine finds them, and none overlaps another.
 
-AND THE COST STAYS IN PROPORTION TO THE TEXT. After a gate match the gate is
-looked for again from a place that leaves out every gate match that would give
-the same place to try: for a name, past the end of its run of name characters.
-A megabyte of one credential word after another is one run, tried once. The
-gate is always looked for again from past where it last matched, so a search
-ends whatever its anchor says.
+AND THE SEARCH ADDS NO COST OF ITS OWN to what a rule's pattern costs. After
+a gate match the gate is looked for again from a place that leaves out every
+gate match that would give the same place to try: for a name, past the end of
+its run of name characters. A megabyte of one credential word after another is
+one run, tried once. What that one try costs is the pattern's affair, here as
+in a search of the whole block. The gate is always looked for again from past
+where it last matched, so a search ends whatever its anchor says.
+
+It is not quicker on every text. Each gate match costs a few calls, so text
+that is little but credential words is searched slower than the whole block
+would be, by up to about four times; on ordinary text and on base64 there are
+few gate matches and the search takes about a fifth of the time.
 
 A rule with no anchor is run over the whole block. That is right for a rule
 that starts with a fixed string, and it is kept for a rule whose match can
@@ -170,7 +176,7 @@ _URL_SCHEME_FIRST_CHAR = re.compile(rules.URL_SCHEME_FIRST_CHAR)
 _URL_SCHEME_MAX_CHARS = 1 + rules.URL_SCHEME_MAX_LATER_CHARS
 
 
-def _name_start(data: bytes, word_start: int, last_replacement_end: int) -> int | None:
+def _name_start(data: bytes, word_start: int, last_replacement_end: int) -> int:
     """Give where a name that holds the word at word_start starts: the start of its run of name characters.
 
     A name rule reads a name only from there (rules._NAME_RUN_START), so it
@@ -237,7 +243,10 @@ def _url_start(data: bytes, scheme_end: int, last_replacement_end: int) -> int |
     """
     earliest = max(last_replacement_end, scheme_end - _URL_SCHEME_MAX_CHARS)
     later_chars_start = run_start(data, scheme_end, _URL_SCHEME_LATER_CHAR_BYTES, earliest)
-    # The character in front of the run of later characters may open the scheme too.
+    # In the table as it stands every first character is a later character too,
+    # so the opener is always inside the run and the `- 1` changes nothing. It
+    # is there for a table in which a scheme may open with a character that
+    # cannot follow: that one would stand in front of the run.
     opener_search_start = max(earliest, later_chars_start - 1)
     opener = _URL_SCHEME_FIRST_CHAR.search(data, opener_search_start, scheme_end)
     return opener.start() if opener is not None else None

@@ -102,7 +102,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=279
+EXPECTED_ROWS=282
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1281,7 +1281,10 @@ for corpus in "${SEARCH_CORPORA[@]}"; do
 done
 
 # A scheme is a letter and up to 31 more characters. The search looks back from
-# `://` for the letter that opens it, no further than a scheme is long.
+# `://` for the letter that opens it, no further than a scheme is long. The two
+# rows that leave a line alone hold the rule's own bound from the other side:
+# the search tries the rule's pattern and nothing else, so it can make no match
+# the pattern does not make.
 URL_USERINFO="://user:$URLPW@db.example.com/app"
 LONGEST_SCHEME="a$(printf '1%.0s' {1..31})"
 fresh
@@ -1339,10 +1342,12 @@ run --apply >/dev/null
 check "every credential word, and PAT, is a place the search looks" \
       "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -o 'REDACTED:by-name' "$ROOT/proj/s.jsonl" | wc -l | tr -d ' ')" "0:8"
 
-# The search must cost time in proportion to the text, as the plain one does.
-# A megabyte of one credential word after another is one run of name
-# characters: looked at again from every word in it, it would take minutes.
-# The same goes for a run of `PAT_`, and for `://` over and over.
+# The search must add no cost of its own to what a rule's pattern costs. A
+# megabyte of one credential word after another is one run of name characters:
+# looked at again from every word in it, it would take minutes. The same goes
+# for a run of `PAT_`, and for `://` over and over: where nothing follows it,
+# where a URL's ending follows it and a scheme is in front, and where the
+# ending follows and no scheme is.
 fresh
 "$PY" - "$ROOT/proj/s.jsonl" <<'PY' || fatal "could not write the runs of fixed strings"
 import json, sys
@@ -1354,6 +1359,8 @@ text = " ".join((
     "PAT_" * WORD_REPEATS,
     "://" * SCHEME_END_REPEATS,
     ("a://b:" + "c" * 20) * URL_REPEATS,
+    "x://y:z@" * URL_REPEATS,
+    "1://y:z@" * URL_REPEATS,
 ))
 open(sys.argv[1], "w").write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
 PY
@@ -1380,6 +1387,23 @@ scrubbed, found = anchored.substitute(b"x" * 1000, stays_in_place, re.compile(b"
 sys.exit(0 if (scrubbed, found) == (b"x" * 1000, 0) else 1)
 PY
 check "a search moves on from a gate that matched nothing, and ends" "$?" "0"
+
+# The comparison must not read "I could not look" as "the same": it is what a
+# search is held against before it is trusted with a real history.
+"$PY" -I -S "$COMPARE" "$T/no-such-file.jsonl" >/dev/null 2>&1
+check "a comparison that could read no file is COULD NOT RUN (2), never 'the same'" "$?" "2"
+COMPARED="$(compared "$SEARCH_DIR/hard.jsonl" "$T/no-such-file.jsonl")"
+check "...and one that could read some says how many it could not" \
+      "$(field files <<<"$COMPARED"):$(field unreadable <<<"$COMPARED"):$(field differing_blocks <<<"$COMPARED")" "1:1:0"
+COMPARE_HOME="$T/compare-home"
+mkdir -p "$COMPARE_HOME/.claude/projects/open" "$COMPARE_HOME/.claude/projects/shut"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$COMPARE_HOME/.claude/projects/open/s.jsonl"
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$COMPARE_HOME/.claude/projects/shut/s.jsonl"
+chmod 000 "$COMPARE_HOME/.claude/projects/shut"
+OUT="$(HOME="$COMPARE_HOME" "$PY" -I -S "$COMPARE" --discover 2>&1)"
+chmod 755 "$COMPARE_HOME/.claude/projects/shut"
+check "...and over what the scrub would read, a directory it could not list is said and counted" \
+      "$(grep -c '^UNREADABLE .*shut' <<<"$OUT"):$(tail -n 1 <<<"$OUT" | field files):$(tail -n 1 <<<"$OUT" | field unreadable)" "1:1:1"
 
 echo
 echo "=== contract: exit codes, the audit line, root discovery ==="

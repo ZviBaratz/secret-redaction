@@ -9,7 +9,8 @@ each block both ways, in memory, and says whether the two gave the same bytes
 and the same counts, and what each cost.
 
 It writes nothing, takes no lock and keeps no record. It prints no content of
-any file: counts, seconds, and the name of a file in which the two differ.
+any file: counts, seconds, the name of a file in which the two differ, and the
+name of a file or a directory it could not read.
 
 Usage:
     compare-searches.py [--in-use] PATH ...   the named files; --in-use reads a text file as
@@ -17,13 +18,17 @@ Usage:
     compare-searches.py --discover            every file the scrub would read on this machine
 
 Prints one line of `name=value` fields:
-    files, unreadable, blocks, differing_blocks, replacements (the plain search's),
-    plain_seconds and scrub_seconds (processor time).
+    files (read to their end), unreadable (files and directories), blocks,
+    differing_blocks, replacements (the plain search's), plain_seconds and
+    scrub_seconds (processor time).
 
 Exit codes:
-    0  the two searches gave the same bytes and counts in every block.
+    0  the two searches gave the same bytes and counts in every block read, and
+       at least one file was read to its end.
     1  a block differed.
-    2  could not run: no file was named or found, or the list of config dirs cannot be used.
+    2  could not run: no file was named or found, none could be read, or the
+       list of config dirs cannot be used. Never a pass: "the same" and "I
+       could not look" must not be the same answer.
 """
 
 from __future__ import annotations
@@ -31,11 +36,13 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import functools
 import os
 import pathlib
 import re
 import sys
 import time
+from collections.abc import Callable
 
 SOURCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "src")
 sys.path.insert(0, SOURCE_DIR)
@@ -55,7 +62,9 @@ ScrubOutput = tuple[bytes, collections.Counter[str]]
 class Comparison:
     """What comparing the two searches over a set of files found, counted."""
 
+    # Files read to their end.
     files: int = 0
+    # Files that could not be read to their end, and directories that could not be listed.
     unreadable: int = 0
     blocks: int = 0
     differing_blocks: int = 0
@@ -105,8 +114,31 @@ def plain_scrub(block: bytes, mode: at_rest.FileMode) -> ScrubOutput:
     return block, counts
 
 
-def compare_file(path: pathlib.Path, in_use: bool, comparison: Comparison) -> bool:
+def seconds_and_output(scrub_block: Callable[[bytes], ScrubOutput], block: bytes) -> tuple[float, ScrubOutput]:
+    """Scrub a block one way, and give the processor time it took with what it returned.
+
+    Parameters
+    ----------
+    scrub_block : callable
+        One of the two searches.
+    block : bytes
+        A block of a file.
+
+    Returns
+    -------
+    tuple of (float, (bytes, collections.Counter))
+        The seconds, then the scrubbed block and its counts.
+    """
+    started = time.process_time()
+    output = scrub_block(block)
+    return time.process_time() - started, output
+
+
+def compare_file(path: pathlib.Path, in_use: bool, comparison: Comparison) -> None:
     """Scrub each block of one file both ways, and add what was found to the comparison.
+
+    The counts are added block by block, so a file that cannot be read to its
+    end still leaves what its first blocks showed.
 
     Parameters
     ----------
@@ -117,41 +149,38 @@ def compare_file(path: pathlib.Path, in_use: bool, comparison: Comparison) -> bo
     comparison : Comparison
         The counts so far, updated in place.
 
-    Returns
-    -------
-    bool
-        True when the two searches gave the same bytes and counts in every block.
-
     Raises
     ------
     OSError
         When the file cannot be opened or read.
     """
     mode = at_rest.mode_of(path, in_use)
-    is_same_in_every_block = True
+    plain_search = functools.partial(plain_scrub, mode=mode)
     for block in at_rest.file_blocks(path, scrubbed=False, mode=mode):
-        plain_started = time.process_time()
-        plain_output = plain_scrub(block, mode)
-        scrub_started = time.process_time()
-        scrub_output = mode.scrub(block)
-        scrub_ended = time.process_time()
-        comparison.plain_seconds += scrub_started - plain_started
-        comparison.scrub_seconds += scrub_ended - scrub_started
+        # The search that runs second reads a block the first left in the
+        # processor's cache, so the two take turns going first.
+        if comparison.blocks % 2 == 0:
+            plain_seconds, plain_output = seconds_and_output(plain_search, block)
+            scrub_seconds, scrub_output = seconds_and_output(mode.scrub, block)
+        else:
+            scrub_seconds, scrub_output = seconds_and_output(mode.scrub, block)
+            plain_seconds, plain_output = seconds_and_output(plain_search, block)
+        comparison.plain_seconds += plain_seconds
+        comparison.scrub_seconds += scrub_seconds
         comparison.blocks += 1
         comparison.replacements += sum(plain_output[1].values())
         if scrub_output != plain_output:
             comparison.differing_blocks += 1
-            is_same_in_every_block = False
-    return is_same_in_every_block
 
 
-def discovered_files() -> list[tuple[pathlib.Path, bool]]:
-    """List every file the scrub would read on this machine, each once, with whether it is in use.
+def discovered_files() -> tuple[list[tuple[pathlib.Path, bool]], list[tuple[pathlib.Path, str]]]:
+    """List every file the scrub would read on this machine, and every directory it could not list.
 
     Returns
     -------
-    list of (pathlib.Path, bool)
-        The files, as the first root that lists each reads it.
+    tuple of (list of (pathlib.Path, bool), list of (pathlib.Path, str))
+        Each file once, as the first root that lists it reads it, with whether
+        it is in use; and each unlisted directory with the reason.
 
     Raises
     ------
@@ -159,13 +188,16 @@ def discovered_files() -> list[tuple[pathlib.Path, bool]]:
         When the list of config dirs cannot be used.
     """
     files: list[tuple[pathlib.Path, bool]] = []
+    unlisted_directories: list[tuple[pathlib.Path, str]] = []
     listed: set[pathlib.Path] = set()
     for root in roots.usable_roots(roots.discover_roots(roots.config_dirs())):
-        for path in roots.root_files(root)[0]:
+        paths_in_root, unlisted_in_root = roots.root_files(root)
+        unlisted_directories += unlisted_in_root
+        for path in paths_in_root:
             if path not in listed:
                 listed.add(path)
                 files.append((path, root.in_use))
-    return files
+    return files, unlisted_directories
 
 
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
@@ -208,28 +240,34 @@ def main(arguments: list[str]) -> int:
     if options.discover and options.paths:
         sys.stderr.write("%s: name files or pass --discover, not both\n" % PROGRAM)
         return EXIT_COULD_NOT_RUN
+    unlisted_directories: list[tuple[pathlib.Path, str]] = []
     if options.discover:
         try:
-            files = discovered_files()
+            files, unlisted_directories = discovered_files()
         except roots.ConfigDirsError as error:
             sys.stderr.write("%s: the list of config dirs cannot be used (%s)\n" % (PROGRAM, error))
             return EXIT_COULD_NOT_RUN
     else:
         files = [(pathlib.Path(path), options.in_use) for path in options.paths]
-    if not files:
+    if not files and not unlisted_directories:
         sys.stderr.write("%s: no file to read\n" % PROGRAM)
         return EXIT_COULD_NOT_RUN
 
     comparison = Comparison()
+    for directory, reason in unlisted_directories:
+        print("UNREADABLE %s: %s" % (roots.display(directory), reason))
+        comparison.unreadable += 1
     for path, in_use in files:
+        differing_blocks_before = comparison.differing_blocks
         try:
-            is_same = compare_file(path, in_use, comparison)
+            compare_file(path, in_use, comparison)
         except OSError as error:
             print("UNREADABLE %s: %s" % (roots.display(path), error.strerror or error))
             comparison.unreadable += 1
-            continue
-        comparison.files += 1
-        if not is_same:
+        else:
+            comparison.files += 1
+        # Named even when the file could not be read to its end: a block of it differed.
+        if comparison.differing_blocks > differing_blocks_before:
             print("DIFFERS %s" % roots.display(path))
     print(
         "files=%d unreadable=%d blocks=%d differing_blocks=%d replacements=%d plain_seconds=%.2f scrub_seconds=%.2f"
@@ -243,7 +281,12 @@ def main(arguments: list[str]) -> int:
             comparison.scrub_seconds,
         )
     )
-    return EXIT_DIFFERS if comparison.differing_blocks else EXIT_SAME
+    if comparison.differing_blocks:
+        return EXIT_DIFFERS
+    if comparison.files == 0:
+        sys.stderr.write("%s: no file could be read -- nothing was compared\n" % PROGRAM)
+        return EXIT_COULD_NOT_RUN
+    return EXIT_SAME
 
 
 if __name__ == "__main__":

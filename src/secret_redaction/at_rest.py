@@ -38,10 +38,10 @@ substituted over the whole block. A rule that starts with a fixed string is
 run exactly so. Three rules start with a class instead, and run so they make
 the regex engine try a match at every byte: url-password and the two name
 rules. Each of those is tried only where a fixed string says a match could be,
-with its own pattern (anchored), which gives the same replacements for a
-fraction of the cost. The assignment-line rules of a file in use are the
-exception and are run over the whole block: their match can start at a line's
-lead, in front of the name.
+with its own pattern (anchored), which gives the same replacements, and on
+ordinary text for a fraction of the cost. The assignment-line rules of a file
+in use are the exception and are run over the whole block: their match can
+start at a line's lead, in front of the name.
 """
 
 from __future__ import annotations
