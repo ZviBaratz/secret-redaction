@@ -406,20 +406,26 @@ Taken on one laptop (x86-64, Python 3.14), to say what the filter costs:
 - **Throughput:** about 27 MB/s on ordinary log lines. A run of lines with none of a
   credential's words in it skips the name rules, which are the slow ones.
 
-The scrub reads only what changed since its last run. Rows in its state table hold a run of
-300,000 capitals, and a megabyte of one credential word after another, with an assignment
-after it and without, to seconds; a row in the filter's holds the same megabyte to seconds
-there. Two more hold the scrub's search to under half the time of trying every rule at
-every byte, on ordinary text and on base64, where it takes about a fifth. On text that is little
-but credential words the search is the slower of the two, by up to about four times.
+The scrub reads only what changed since its last run. Rows in the two tables hold each of these
+to seconds:
+
+- a run of 300,000 capitals, in the scrub;
+- a megabyte of one credential word after another: with nothing assigned after it in the scrub,
+  and before a value no rule takes in both tools;
+- an indented private key cut off before its END line in the scrub, and a megabyte of blanks
+  under a key's header in both tools.
+
+Two more rows hold the scrub's search to under half the time of trying every rule at every
+byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
+credential words the search is the slower of the two, by up to about four times.
 
 ## Tests
 
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (162 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (283 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (165 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (285 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

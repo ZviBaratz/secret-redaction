@@ -102,7 +102,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=283
+EXPECTED_ROWS=285
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1637,6 +1637,13 @@ printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$PEMHDR" "$PEMB64" "$
 run_text --apply >/dev/null
 check "a private key in plain text with a line number on every line loses its body" \
       "$(grep -cF -- "$PEMB64" "$TX/numbered.txt"):$(grep -c 'REDACTED:private-key' "$TX/numbered.txt")" "0:1"
+# The blanks after a line's number are part of its lead, as a listing that
+# pads its lines prints them.
+fresh_text
+printf '   1\t  %s\n   2\t  %s\n   3\t  %s\n   4\t  %s\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" > "$TX/numbered-and-padded.txt"
+run_text --apply >/dev/null
+check "...and so does one with blanks after each line's number" \
+      "$(grep -cF -- "$PEMB64" "$TX/numbered-and-padded.txt"):$(grep -c 'REDACTED:private-key' "$TX/numbered-and-padded.txt")" "0:1"
 
 fresh_text
 printf "grep -E '^SERVICE_PASSWORD=[^-a-z0-9]' .env\nAPI_TOKEN={{secrets.API_TOKEN}}\nCI_SECRET=(lookup_the_value)\nGH_TOKEN=%s\n" \
@@ -1717,6 +1724,26 @@ forget_record
 run_text --apply >/dev/null
 check "...and a second run leaves it as the first did, and counts nothing" \
       "$(same_or_differs "$TX/cut-off-then-a-line.env" "$T/cut-off.expected"):$(read_and_replaced)" "same:scanned=3 replacements=0"
+
+# A key across real lines may be indented, and may be cut off before its END
+# line. A line's lead read as two runs of blanks, with a line number between
+# them or none, can be read as many ways as it has blanks, and one more. With
+# no END line to stop at, the engine tried every way of reading every line:
+# three to the power of the lines at two spaces, so that a file of under a
+# kilobyte held a run until the unit's cap ended it. A megabyte of blanks
+# under a header cost the square of its length the same way.
+fresh_text
+{
+  printf 'key: |\n  %s\n' "$PEMHDR"
+  for _ in {1..30}; do printf '  %s\n' "$PEMB64"; done
+  printf 'next: 1\n'
+} > "$TX/cut-off-indented.yaml"
+"$PY" -c 'import sys
+BLANKS = 1_000_000
+sys.stdout.write(sys.argv[1] + "\n" + " " * BLANKS + "!\n")' "$PEMHDR" > "$TX/blanks-under-a-header.txt"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "an indented key cut off before its END line, and a megabyte of blanks under a header, are read in seconds" "$?" "0"
 
 # Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
 # the key's first line 76 bytes before the first cut, so its body falls in the

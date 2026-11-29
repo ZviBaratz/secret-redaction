@@ -283,19 +283,27 @@ SHAPES: tuple[Shape, ...] = (
 # (Proc-Type and DEK-Info headers) does not match, in this form or the JSON
 # one: at rest its body stays, encrypted under its passphrase. The filter
 # drops it.
-_TEXT_LINE_LEAD = rb"[ \t]*(?:[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb"))?[ \t]*"
+#
+# A LEAD READS ONE WAY: indentation, then a line number with the blanks after
+# it, or no number. Written as two runs of blanks with an optional number
+# between them, a lead with no number can be read as many ways as it has
+# blanks and one more, and a key with no END line to stop at made the regex
+# engine try every way for every line: three to the power of a key's lines at
+# two spaces of indentation.
+LINE_NUMBER = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb")"
+KEY_LINE_LEAD = rb"[ \t]*(?:" + LINE_NUMBER + rb"[ \t]*)?"
 TEXT_PRIVATE_KEY_PATTERN = (
     rb"(?P<before>"
     + PRIVATE_KEY_BEGIN
     + rb"[ \t]*\r?\n"
-    + _TEXT_LINE_LEAD
+    + KEY_LINE_LEAD
     + rb")"
     + _BASE64_RUN
     + rb"(?:[ \t]*\r?\n"
-    + _TEXT_LINE_LEAD
+    + KEY_LINE_LEAD
     + _BASE64_RUN
     + rb")*"
-    rb"(?=[ \t]*\r?\n" + _TEXT_LINE_LEAD + PRIVATE_KEY_END + rb")"
+    rb"(?=[ \t]*\r?\n" + KEY_LINE_LEAD + PRIVATE_KEY_END + rb")"
 )
 PRIVATE_KEY_LABEL = "private-key"
 

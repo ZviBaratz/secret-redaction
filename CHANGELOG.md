@@ -31,8 +31,20 @@ All notable changes to this project are documented here. The format follows
   name taken once. The names matched are the same: about 530,000 generated texts give the same
   output from the old patterns and the new, through the filter and through the scrub's three
   ways of reading a file. Both megabytes now pass in under a second, and a row in each table
-  holds that (162 checks for the filter in all, from 158). `rules.CREDENTIAL_NAME` and
-  `rules.KEY_NAME` changed.
+  holds them to seconds. `rules.CREDENTIAL_NAME` and `rules.KEY_NAME` changed.
+- **An indented private key with no END line could hold the scrub for hours, and a line of
+  blanks under a key's header the filter.** A key's line may open with indentation and a line
+  number. That lead was written as two runs of blanks with an optional number between them,
+  so with no number it could be read as many ways as it has blanks, and one more. In a text
+  file, a key cut off before its END line made the scrub try every reading of every line:
+  three to the power of the key's lines at two spaces of indentation. Twelve lines, 853
+  bytes, took four seconds, and thirty would not have finished. Through the filter, a line of
+  blanks under a key's header cost the square of its length, and under an old-format key's
+  `Proc-Type` line the cube. A lead now reads one way (`rules.KEY_LINE_LEAD`, which both
+  tools use). What matches is the same: about 1.2 million generated texts of key lines give
+  the same output from the old lead and the new, through the filter and through the scrub's
+  three ways of reading a file. Rows in each table hold the cost to seconds, and a lead with
+  blanks after its line number (285 checks for the scrub in all, 165 for the filter).
 - **A private key written with escaped newlines, cut off after a line of base64, was replaced
   only as the last line of its block.** Such a key ends where its line does, with no closing
   quote: a value in an `.env` file, say. The rule took "the end" for the end of the text it was
@@ -49,8 +61,8 @@ All notable changes to this project are documented here. The format follows
   gave the same bytes and counts and what each cost. `--discover` runs it over every file the
   scrub would read. It writes nothing and prints no content of a file, and having read no file
   it exits 2, never 0.
-- **20 rows in `scripts/test-scrub-transcript-secrets.sh`** for the search and its comparison
-  (283 checks in all, from 258). The search takes under half the plain one's time on ordinary
+- **20 rows in `scripts/test-scrub-transcript-secrets.sh`** for the search and its
+  comparison. The search takes under half the plain one's time on ordinary
   text and on base64, and gives the same bytes and counts on hard cases in each way a file is
   read. It reads a scheme at its longest and a name of 700 characters, adds no cost of its own
   on a megabyte of one fixed string after another, and always moves on from where it last

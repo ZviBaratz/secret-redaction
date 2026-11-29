@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=162
+EXPECTED_ROWS=165
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -432,6 +432,10 @@ check "--shapes-only drops a key's body too" \
 # file-reading tools print one.
 check "a key printed with numbered lines loses its body too" \
       "$(printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
+# The blanks after a line's number are part of its lead, as a listing that
+# pads its lines prints them.
+check "…and with blanks after each line's number" \
+      "$(printf '   1\t  %s\n   2\t  %s\n   3\t  %s\n   4\t  %s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
 
 # A key in the old encrypted PEM format: two header lines and a blank one stand
 # between the BEGIN line and the body. The body is encrypted under a passphrase
@@ -539,6 +543,22 @@ check "a megabyte of one credential word after another, before a value, is filte
 # keep a value under 8 characters.
 check "…with the one value a rule takes replaced, and the three lines kept" \
       "$(grep -c 'REDACTED:by-name' "$T/runs-of-words.out"):$(wc -l < "$T/runs-of-words.out" | tr -d ' ')" "1:3"
+
+# A line under a private key's header is read for a line of the key: its lead
+# of blanks, a line number or none, then base64. The lead read as two runs of
+# blanks can be read as many ways as it has blanks, and a line of nothing but
+# blanks under a header cost the square of its length. Under an old-format
+# key's Proc-Type line, where a blank line is a line of the key too, the cube:
+# 2,000 blanks held a pipe for twenty seconds.
+"$PY" -c 'import sys
+header = sys.argv[1]
+sys.stdout.write(header + "\n" + " " * 1_000_000 + "!\n")
+sys.stdout.write(header + "\nProc-Type: 4,ENCRYPTED\n" + " " * 100_000 + "!\n")' "$KEY_HEADER" > "$T/blanks-under-a-header.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/blanks-under-a-header.txt" > "$T/blanks-under-a-header.out" 2>&1
+check "a megabyte of blanks under a key's header, and under its Proc-Type line, is filtered in seconds" "$?" "0"
+# Neither line of blanks is a line of a key: both are kept. The Proc-Type line goes with its key.
+check "…with both lines of blanks kept, and each header cut after its marker" \
+      "$(wc -l < "$T/blanks-under-a-header.out" | tr -d ' '):$(grep -c 'REDACTED:private-key' "$T/blanks-under-a-header.out"):$(grep -c '!$' "$T/blanks-under-a-header.out")" "4:2:2"
 
 echo
 echo "=== the command itself ==="
