@@ -157,8 +157,28 @@ _JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + rb"(?:[ ]|\\t)*"
 _JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|$)"
 
 # What may open a URL: a scheme of bounded length, so that a long run of
-# letters costs no more than its length.
-_URL_SCHEME = rb"[A-Za-z][A-Za-z0-9+.-]{0,31}://"
+# letters costs no more than its length. It is one first character, up to
+# URL_SCHEME_MAX_LATER_CHARS later ones, then URL_SCHEME_END.
+URL_SCHEME_FIRST_CHAR = rb"[A-Za-z]"
+URL_SCHEME_LATER_CHAR = rb"[A-Za-z0-9+.-]"
+URL_SCHEME_MAX_LATER_CHARS = 31
+URL_SCHEME_END = b"://"
+_URL_SCHEME = (
+    URL_SCHEME_FIRST_CHAR + URL_SCHEME_LATER_CHAR + b"{0,%d}" % URL_SCHEME_MAX_LATER_CHARS + re.escape(URL_SCHEME_END)
+)
+# What follows a scheme in url-password at rest: the user with its colon, then
+# the password. The rule and URL_PASSWORD_ENDING_AT_REST are both built from
+# these, so neither can change without the other.
+_URL_USER_AT_REST = rb'[^:@/\s"\\]*:'
+_URL_PASSWORD_AT_REST = rb'[^@/\s"\\<]+'
+# The label of the one shape that reads a URL.
+URL_SHAPE_LABEL = "url-password"
+# THE ENDING of url-password at rest, from the scheme's `://` on. Every match
+# of the rule holds a match of it, and it starts with a fixed string, so a
+# search can go from one `://` to the next and try the rule only there
+# (anchored). The rule itself starts with a class, any letter, and run over a
+# block it makes the regex engine try a match at every byte.
+URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _URL_PASSWORD_AT_REST + rb"@"
 
 # Longest and most specific first, so a broader pattern cannot take half of a
 # narrower one's match.
@@ -230,9 +250,9 @@ SHAPES: tuple[Shape, ...] = (
         ),
     ),
     Shape(
-        "url-password",
+        URL_SHAPE_LABEL,
         in_a_pipe=rb"(?P<before>" + _URL_SCHEME + rb"[^:@\s/]*:)[^@\s/]+(?P<after>@)",
-        at_rest=rb"(?P<before>" + _URL_SCHEME + rb'[^:@/\s"\\]*:)[^@/\s"\\<]+(?P<after>@)',
+        at_rest=(rb"(?P<before>" + _URL_SCHEME + _URL_USER_AT_REST + rb")" + _URL_PASSWORD_AT_REST + rb"(?P<after>@)"),
     ),
 )
 
@@ -326,8 +346,9 @@ PAT_WORD = b"PAT"
 # (base64 of zero bytes, a hex dump) and never finish a large file. It also
 # means a name need not follow whitespace: it may follow a quote, an `=` or a
 # comma, or the `n` of an escaped newline.
-_NAME_RUN_START = rb"(?<![A-Z0-9_])(?=[A-Z0-9_]*=)"
-CREDENTIAL_NAME = _NAME_RUN_START + rb"[A-Z0-9_]*(?:" + b"|".join(CREDENTIAL_WORDS) + rb")[A-Z0-9_]*"
+NAME_CHAR = rb"[A-Z0-9_]"
+_NAME_RUN_START = rb"(?<!" + NAME_CHAR + rb")(?=" + NAME_CHAR + rb"*=)"
+CREDENTIAL_NAME = _NAME_RUN_START + NAME_CHAR + rb"*(?:" + b"|".join(CREDENTIAL_WORDS) + rb")" + NAME_CHAR + rb"*"
 # PAT is a rule of its own, and it must end the name. Inside the alternation
 # above, the trailing `[A-Z0-9_]*` would absorb what follows it, and
 # `SOME_PATH=`, `MY_PATHS=` and `COMPATIBLE=` would all be redacted. Requiring
@@ -335,8 +356,14 @@ CREDENTIAL_NAME = _NAME_RUN_START + rb"[A-Z0-9_]*(?:" + b"|".join(CREDENTIAL_WOR
 # the whole name, which read from the start of its run keeps `COMPAT=` out. A
 # redactor that mangles ordinary variables is one somebody takes out of the
 # pipeline.
-PAT_NAME = _NAME_RUN_START + rb"(?:[A-Z0-9_]*_)?" + PAT_WORD
+PAT_NAME = _NAME_RUN_START + rb"(?:" + NAME_CHAR + rb"*_)?" + PAT_WORD
 CREDENTIAL_NAMES: tuple[bytes, ...] = (CREDENTIAL_NAME, PAT_NAME)
+# THE WORDS EACH PATTERN OF A NAME MUST HOLD, in the order of CREDENTIAL_NAMES:
+# every name a pattern matches holds one of its words. A search can go from
+# one word to the next and try the pattern only at the name around it
+# (anchored). Both patterns start with a class, any name character, and run
+# over a block they make the regex engine try a match at every byte.
+CREDENTIAL_NAME_WORDS: tuple[tuple[bytes, ...], ...] = (CREDENTIAL_WORDS, (PAT_WORD,))
 
 # The same names in any letter case, with the separators a key in JSON, YAML,
 # TOML or an ini file may hold (`apiKey`, `client-secret`, `aws.secret.key`). A
@@ -427,6 +454,25 @@ def is_placeholder(value: bytes, quote_form: QuoteForm | None, placeholder: re.P
     if is_literal_quote and OPENS_LITERAL_TEXT.match(value) and not HOLDS_WHITESPACE.search(value):
         return False
     return placeholder.match(value) is not None
+
+
+def bytes_matching(char_class: bytes) -> bytes:
+    """List the bytes a character class matches, for a test of one byte without the regex engine.
+
+    Read from the class itself, so that a list of bytes cannot fall behind the
+    pattern it stands for.
+
+    Parameters
+    ----------
+    char_class : bytes
+        The source of a pattern that matches one byte, such as NAME_CHAR.
+
+    Returns
+    -------
+    bytes
+        Every byte the class matches, in order.
+    """
+    return bytes(byte for byte in range(256) if re.fullmatch(char_class, bytes([byte])))
 
 
 def rule_labels() -> list[str]:

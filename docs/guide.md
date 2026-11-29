@@ -325,6 +325,21 @@ tool is built for is a later reader of the files, not forensics.
 Every file is read in blocks of about 1 MiB that end at a newline, so memory does not grow with
 the size of a file. A single line is held whole, however long it is.
 
+What a rule replaces is defined by its pattern, substituted over a whole block. Most patterns
+start with a fixed string (`gho_`, `sk-ant-`), and the regex engine goes from one occurrence of
+it to the next. Three start with a class instead: a name may open with any capital, and a URL's
+scheme with any letter. Run over a block, those make the engine try a match at every byte, and
+they took 85 % of a scan. The scrub tries each of them only where a fixed string says a match
+could be (`://`, a credential word, `PAT`), at the one place such a match would start, with the
+rule's own pattern. What is replaced is the same. A file under `file-history/` or `jobs/` keeps
+the plain search for its name rules, whose match can start in front of the name.
+
+`scripts/compare-searches.py` holds the two searches against each other. It scrubs every block
+of the files it is given both ways, in memory, and says whether they gave the same bytes and
+counts and what each cost. With `--discover` it does so over every file the scrub would read
+on your machine. It writes nothing and prints counts, seconds, and the name of a file in which
+the two differ.
+
 ### Only what changed is read
 
 A file read clean is recorded by path, size, modification time and inode, under a digest of the
@@ -386,8 +401,10 @@ Taken on one laptop (x86-64, Python 3.14), to say what the filter costs:
 - **Throughput:** about 27 MB/s on ordinary log lines. A run of lines with none of a
   credential's words in it skips the name rules, which are the slow ones.
 
-The scrub reads only what changed since its last run, in time proportional to what it reads: a
-row in its state table holds a run of 300,000 capitals to seconds.
+The scrub reads only what changed since its last run, in time proportional to what it reads:
+rows in its state table hold a run of 300,000 capitals, and a megabyte of one credential word
+after another, to seconds. Two more hold its search to under half the time of trying every rule
+at every byte, on ordinary text and on base64.
 
 ## Tests
 
@@ -395,7 +412,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (158 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (258 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (275 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

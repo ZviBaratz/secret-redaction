@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **The scrub's scan is several times quicker, and replaces exactly what it did.** Three of the
+  17 patterns run over a transcript took 85 % of a scan: the two name rules and `url-password`.
+  None starts with a fixed string, so run over a block each made the regex engine try a match
+  at every byte. Each is now tried only where a fixed string says a match could be (`://`, a
+  credential word, `PAT`), at the one place such a match would start, with its own unchanged
+  pattern (`src/secret_redaction/anchored.py`). No pattern changed. The assignment-line rules
+  of a file in use (`file-history/`, `jobs/`) are still run over the whole block.
+
+### Added
+
+- **`scripts/compare-searches.py`**, which scrubs every block of the files it is given both
+  ways, by the scrub's search and by every rule over the whole block, and says whether the two
+  gave the same bytes and counts and what each cost. `--discover` runs it over every file the
+  scrub would read. It writes nothing and prints no content of a file.
+- **17 rows in `scripts/test-scrub-transcript-secrets.sh`** (275 checks, from 258). The search
+  takes under half the plain one's time on ordinary text and on base64, and gives the same
+  bytes and counts on hard cases in each way a file is read. It reads a scheme at its longest
+  and a name of 700 characters, costs time in proportion to the text on a megabyte of one
+  fixed string after another, and always moves on from where it last looked.
+
 ## 0.1.1 - 2026-11-29
 
 ### Fixed

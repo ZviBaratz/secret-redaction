@@ -37,6 +37,10 @@
 #                the scrubber does, and no file is ever held whole in memory.
 #                "Not read" is seen from outside: the recorded files are made
 #                unreadable, so a run that opened one would say SKIP.
+#   the search   a costly rule is tried only where a fixed string says it could
+#                match, which must be quicker than trying it at every byte, give
+#                the same bytes and counts, and cost time in proportion to the
+#                text. scripts/compare-searches.py scrubs a block both ways.
 #   contract     exit codes, the audit line, and nested roots.
 #   more places  prompt history, pastes, checkpoints and jobs: a root that is
 #                one file, a root read as text (a private key across real
@@ -98,7 +102,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=258
+EXPECTED_ROWS=275
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1099,6 +1103,283 @@ LONG_RUN_TIMEOUT_SECONDS=30
 timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --dry-run >/dev/null 2>&1
 check "a long run of capitals with no name in it is read in seconds, not minutes" "$?" "0"
+
+echo
+echo "=== the search: a costly rule is tried only where it could match ==="
+
+# THREE RULES COST MOST OF A SCAN, because none starts with a fixed string: a
+# name may open with any capital, and a URL's scheme with any letter. Run over
+# a whole block, each makes the regex engine try a match at every byte. The
+# scrub tries each only where a fixed string says a match could be (`://`, a
+# credential word, PAT), at the one place such a match would start, with the
+# rule's own pattern.
+#
+# compare-searches.py scrubs each block both ways, in memory: by the scrub's
+# search, and by the plain one, every rule over the whole block, which is the
+# definition of what is replaced. It says whether the two gave the same bytes
+# and counts, and what each cost.
+COMPARE="$REPO/scripts/compare-searches.py"
+[[ -f "$COMPARE" ]] || fatal "no $COMPARE"
+SEARCH_DIR="$T/search"
+mkdir -p "$SEARCH_DIR" || fatal "cannot create $SEARCH_DIR"
+"$PY" - "$SEARCH_DIR" "$SHAPELESS" "$URLPW" "$GHO" "$PEMHDR" "$PEMB64" "$PEMFTR" <<'PY' || fatal "could not write the search corpora"
+import base64, json, random, sys
+
+directory, shapeless, url_password, github_token, key_header, key_body, key_footer = sys.argv[1:8]
+MEBIBYTE = 1024 * 1024
+PROSE_CORPUS_BYTES = 8 * MEBIBYTE
+BASE64_CORPUS_BYTES = 6 * MEBIBYTE
+HARD_CORPUS_BYTES = 3 * MEBIBYTE
+# What ordinary tool output holds: mostly plain words, and now and then a path, a plain URL, or
+# capitals that are no credential's name. One word in OCCASIONAL_EVERY_WORDS is an occasional one.
+PLAIN_WORDS = (
+    "the", "scrub", "reads", "each", "file", "in", "blocks", "and", "a", "rule", "is", "tried",
+    "where", "it", "could", "match", "x = y + 1;", "README.md", "2026-11-29T03:18:32Z", "return",
+    "def", "import", "line", "of", "output", "from", "tool", "with", "some", "words", "before",
+    "after", "result", "status", "ok", "true", "None", "42", "src/main.py:17", "{", "}",
+)
+OCCASIONAL_WORDS = (
+    "PATH=/usr/local/bin:/usr/bin", "export LANG=C.UTF-8", "see https://example.com/docs/page",
+    "ssh://git@example.com/team/repository.git", "the TOKEN", "a PATTERN", "COMPAT=1",
+    "MAX_TOKENS=4096", "HTTP_PROXY=", "the SECRET",
+)
+OCCASIONAL_EVERY_WORDS = 200
+RECORD_CHARACTERS = (500, 4_000, 30_000)
+BASE64_EVERY_RECORDS = 7
+BASE64_RAW_BYTES = 3_000
+TEXT_LINE_WORDS = 14
+generator = random.Random(20261129)
+
+
+def word():
+    is_occasional = generator.randrange(OCCASIONAL_EVERY_WORDS) == 0
+    return generator.choice(OCCASIONAL_WORDS if is_occasional else PLAIN_WORDS)
+
+
+def prose(characters):
+    words = []
+    length = 0
+    while length < characters:
+        words.append(word())
+        length += len(words[-1]) + 1
+    return " ".join(words)
+
+
+def record(text):
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+
+longest_scheme = "a" + "1" * 31
+userinfo = "://user:" + url_password + "@db.example.com/app"
+HARD_CASES = [
+    "token " + github_token + " here",
+    "MY_SERVICE_TOKEN=" + shapeless,
+    'export DB_PASSWORD="horse ' + shapeless + '"',
+    '    export API_KEY="indented ' + shapeless + '"  # with a comment',
+    "GITHUB_PAT='" + shapeless + "'",
+    "PAT=" + shapeless,
+    "CLIENT_SECRET=" + shapeless + " and APIKEY=" + shapeless,
+    "FIRST_TOKEN=" + shapeless + ",SECOND_PASSWD=" + shapeless,
+    "GLUED_TOKEN=" + shapeless + "INNER_TOKEN=" + shapeless,
+    'if [ "$SERVICE_TOKEN" = "' + shapeless + '" ]; then OTHER_CREDENTIAL=\'' + shapeless + "'; fi",
+    "A" * 700 + "_TOKEN=" + shapeless,
+    "TOKEN" * 300 + " is no assignment",
+    "SECRET" * 300 + "=" + shapeless,
+    "API_KEY=$API_KEY_FROM_VAULT and SECRET=<your secret here>",
+    "COMPAT=" + shapeless + " XPAT=" + shapeless + " MY_PATH=/usr/local/bin MAX_TOKENS=4096",
+    "TOKEN=[" + shapeless + "] and SECRET=(" + shapeless + ")",
+    "Authorization: Bearer " + shapeless,
+    "postgres" + userinfo,
+    "redis://:" + url_password + "@cache.example.com:6379",
+    "see https" + userinfo + " and ftp" + userinfo + " on one line",
+    longest_scheme + userinfo,
+    "b" + longest_scheme + userinfo,
+    "1234" + userinfo,
+    "9" * 40 + "ab" + userinfo,
+    "a.b+c-d" + userinfo,
+    "x+1.2-3" + userinfo,
+    "ssh://git@github.com/example/repository.git and https://example.com:8443/path?user=a@b",
+    "://" * 200 + " and " + ("a://b:" + "c" * 20) * 50,
+    key_header + "\n" + key_body + "\n" + key_body + "\n" + key_footer,
+]
+
+with open(directory + "/prose.jsonl", "w") as transcript:
+    written = 0
+    index = 0
+    while written < PROSE_CORPUS_BYTES:
+        if index % BASE64_EVERY_RECORDS == BASE64_EVERY_RECORDS - 1:
+            text = base64.b64encode(generator.randbytes(BASE64_RAW_BYTES)).decode()
+        else:
+            text = prose(RECORD_CHARACTERS[index % len(RECORD_CHARACTERS)])
+        written += transcript.write(record(text))
+        index += 1
+
+with open(directory + "/base64.jsonl", "w") as transcript:
+    written = 0
+    while written < BASE64_CORPUS_BYTES:
+        written += transcript.write(record(base64.b64encode(generator.randbytes(BASE64_RAW_BYTES)).decode()))
+
+with open(directory + "/hard.jsonl", "w") as transcript:
+    written = 0
+    index = 0
+    while written < HARD_CORPUS_BYTES:
+        hard_case = HARD_CASES[index % len(HARD_CASES)]
+        written += transcript.write(record(prose(2_000) + "\n" + hard_case + "\n" + prose(2_000)))
+        index += 1
+
+with open(directory + "/hard.txt", "w") as text_file:
+    written = 0
+    index = 0
+    while written < HARD_CORPUS_BYTES:
+        lines = [" ".join(word() for _ in range(TEXT_LINE_WORDS)) for _ in range(20)]
+        lines.append(HARD_CASES[index % len(HARD_CASES)])
+        written += text_file.write("\n".join(lines) + "\n")
+        index += 1
+PY
+# The summary line of a comparison, and one field of it.
+compared() { "$PY" -I -S "$COMPARE" "$@" 2>&1 | tail -n 1; }
+field() { grep -o "$1=[0-9.]*" | cut -d= -f2; }
+# "yes" when a comparison's summary line shows the scrub's search taking under
+# half the plain one's time. Anything else, a line that is no summary among
+# them, is not a pass.
+took_under_half() {
+    "$PY" -c 'import sys
+plain_seconds, scrub_seconds = float(sys.argv[1]), float(sys.argv[2])
+print("yes" if plain_seconds > 0 and scrub_seconds * 2 < plain_seconds else "no")' \
+        "$(field plain_seconds <<<"$1")" "$(field scrub_seconds <<<"$1")" 2>/dev/null || echo "no measurement"
+}
+
+# Two transcripts with nothing to replace in them. The plain search takes five
+# to six times as long on each; half is the bar, so that a slow machine does
+# not fail a row and a search back at every byte does. It takes both to hold
+# every anchor: without the name rules' the first reads at 1.3 times the plain
+# search's speed, and without url-password's the second reads at 1.7 times
+# (the first still at 2.3, since a scheme can open at any letter and ordinary
+# text has fewer of them in a row).
+check "a transcript of ordinary text is scrubbed in under half the time that trying every rule at every byte takes" \
+      "$(took_under_half "$(compared "$SEARCH_DIR/prose.jsonl")")" "yes"
+check "...and so is one of base64, where a scheme could open at any letter" \
+      "$(took_under_half "$(compared "$SEARCH_DIR/base64.jsonl")")" "yes"
+
+# The same answer, in every way a file is read: names quoted every way, two on
+# a line, one glued behind another's value, a name of 700 characters, schemes at
+# the longest length read and one past it, placeholders and the names PAT must
+# not reach, a private key.
+SEARCH_CORPORA=(
+    "a transcript|hard.jsonl|"
+    "a text file|hard.txt|"
+    "a text file in use|hard.txt|--in-use"
+)
+for corpus in "${SEARCH_CORPORA[@]}"; do
+    title="${corpus%%|*}"; rest="${corpus#*|}"
+    file="${rest%%|*}"; option="${rest#*|}"
+    # shellcheck disable=SC2086  # the option is one word or none
+    COMPARED="$(compared $option "$SEARCH_DIR/$file")"
+    replaced_any="$([[ "$(field replacements <<<"$COMPARED")" -gt 0 ]] 2>/dev/null && echo some || echo none)"
+    check "the scrub's search and the plain one give the same bytes and counts in $title" \
+          "$(field differing_blocks <<<"$COMPARED"):$replaced_any" "0:some"
+done
+
+# A scheme is a letter and up to 31 more characters. The search looks back from
+# `://` for the letter that opens it, no further than a scheme is long.
+URL_USERINFO="://user:$URLPW@db.example.com/app"
+LONGEST_SCHEME="a$(printf '1%.0s' {1..31})"
+fresh
+line "the address $LONGEST_SCHEME$URL_USERINFO is read" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a scheme of a letter and 31 digits, the longest read, has its password replaced" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -c 'REDACTED:url-password' "$ROOT/proj/s.jsonl")" "0:1"
+fresh
+line "the address ${LONGEST_SCHEME}1$URL_USERINFO is not" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "...and a letter with 32 digits after it is no scheme: the line is left alone" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -c 'REDACTED' "$ROOT/proj/s.jsonl")" "1:0"
+fresh
+line "the address 99ab$URL_USERINFO is read" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "digits in front of a scheme do not hide it" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -c 'REDACTED:url-password' "$ROOT/proj/s.jsonl")" "0:1"
+fresh
+line "the address 1234$URL_USERINFO is not" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a scheme with no letter in it is none: the line is left alone" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -c 'REDACTED' "$ROOT/proj/s.jsonl")" "1:0"
+fresh
+line "the address x+1.2-3$URL_USERINFO is read" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a scheme may hold digits and signs after its letter, and none of them hides the letter" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -c 'x+1.2-3://user:<REDACTED:url-password>@' "$ROOT/proj/s.jsonl")" "0:1"
+fresh
+line "first https$URL_USERINFO then ftp$URL_USERINFO and no more" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "two URLs on one line both lose their passwords" \
+      "$(grep -cF "$URLPW" "$ROOT/proj/s.jsonl"):$(grep -o 'REDACTED:url-password' "$ROOT/proj/s.jsonl" | wc -l | tr -d ' ')" "0:2"
+
+# A name is read from the start of its run of name characters, however far
+# back from the credential word that is, and each name on a line is read.
+fresh
+line "env\\n$(printf 'A%.0s' {1..700})_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a name of 700 characters is read from its start, and its value replaced" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -c '_TOKEN=<REDACTED:by-name>' "$ROOT/proj/s.jsonl")" "0:1"
+fresh
+line "env FIRST_TOKEN=$SHAPELESS,SECOND_PASSWD=$SHAPELESS end" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "two names on one line both lose their values" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -o 'REDACTED:by-name' "$ROOT/proj/s.jsonl" | wc -l | tr -d ' ')" "0:2"
+fresh
+line "env GLUED_TOKEN=${SHAPELESS}INNER_TOKEN=$SHAPELESS end" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a name inside another's value is part of that value, replaced with it and not read again" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -o 'REDACTED:by-name' "$ROOT/proj/s.jsonl" | wc -l | tr -d ' '):$(grep -c 'INNER_TOKEN' "$ROOT/proj/s.jsonl")" "0:1:0"
+fresh
+line "A_TOKEN=$SHAPELESS B_SECRET=$SHAPELESS C_PASSWORD=$SHAPELESS D_PASSWD=$SHAPELESS E_API_KEY=$SHAPELESS F_APIKEY=$SHAPELESS G_CREDENTIAL=$SHAPELESS H_PAT=$SHAPELESS" \
+    > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "every credential word, and PAT, is a place the search looks" \
+      "$(grep -cF "$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -o 'REDACTED:by-name' "$ROOT/proj/s.jsonl" | wc -l | tr -d ' ')" "0:8"
+
+# The search must cost time in proportion to the text, as the plain one does.
+# A megabyte of one credential word after another is one run of name
+# characters: looked at again from every word in it, it would take minutes.
+# The same goes for a run of `PAT_`, and for `://` over and over.
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" <<'PY' || fatal "could not write the runs of fixed strings"
+import json, sys
+WORD_REPEATS = 200_000
+SCHEME_END_REPEATS = 300_000
+URL_REPEATS = 50_000
+text = " ".join((
+    "TOKEN" * WORD_REPEATS,
+    "PAT_" * WORD_REPEATS,
+    "://" * SCHEME_END_REPEATS,
+    ("a://b:" + "c" * 20) * URL_REPEATS,
+))
+open(sys.argv[1], "w").write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+PY
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --dry-run >/dev/null 2>&1
+check "a megabyte of credential words, of PAT_, and of :// is read in seconds, not minutes" "$?" "0"
+
+# Whatever an anchor says, the search goes on from past the place its gate
+# matched. A gate that matched nothing, and an anchor that asked to look again
+# from the same place, would otherwise hold a run at one byte for ever.
+SEARCH_MOVES_ON_TIMEOUT_SECONDS=10
+timeout "$SEARCH_MOVES_ON_TIMEOUT_SECONDS" "$PY" -I -S - "$PACKAGE_SOURCE" <<'PY' >/dev/null 2>&1
+import re, sys
+
+sys.path.insert(0, sys.argv[1])
+from secret_redaction import anchored
+
+stays_in_place = anchored.Anchor(
+    gate=re.compile(b""),
+    match_start=lambda data, gate_start, last_replacement_end: None,
+    next_search_start=lambda data, gate_match: gate_match.start(),
+)
+scrubbed, found = anchored.substitute(b"x" * 1000, stays_in_place, re.compile(b"y"), lambda match: b"")
+sys.exit(0 if (scrubbed, found) == (b"x" * 1000, 0) else 1)
+PY
+check "a search moves on from a gate that matched nothing, and ends" "$?" "0"
 
 echo
 echo "=== contract: exit codes, the audit line, root discovery ==="

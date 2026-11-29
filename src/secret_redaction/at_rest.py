@@ -32,18 +32,29 @@ Every file is read in blocks that end at a newline, never whole. No rule can
 match a newline but the text form of private-key, and a text file's blocks are
 never cut inside a key, so a block is scrubbed exactly as the whole file would
 be and memory does not grow with the file.
+
+HOW A BLOCK IS SEARCHED. What a rule replaces is defined by its pattern,
+substituted over the whole block. A rule that starts with a fixed string is
+run exactly so. Three rules start with a class instead, and run so they make
+the regex engine try a match at every byte: url-password and the two name
+rules. Each of those is tried only where a fixed string says a match could be,
+with its own pattern (anchored), which gives the same replacements for a
+fraction of the cost. The assignment-line rules of a file in use are the
+exception and are run over the whole block: their match can start at a line's
+lead, in front of the name.
 """
 
 from __future__ import annotations
 
 import collections
+import functools
 import json
 import pathlib
 import re
 from collections.abc import Callable, Iterator
 from typing import BinaryIO, NamedTuple
 
-from secret_redaction import roots, rules
+from secret_redaction import anchored, roots, rules
 
 # Read and rewrite in blocks this size, each cut at a newline. Small enough
 # that memory stays flat whatever a transcript weighs, large enough that the
@@ -70,6 +81,15 @@ _ASSIGNMENT_END = rb"(?=[ \t]*(?:#[^\r\n]*)?\r?$)"
 _PRIVATE_KEY_BEGIN = re.compile(rules.PRIVATE_KEY_BEGIN)
 _PRIVATE_KEY_END = re.compile(rules.PRIVATE_KEY_END)
 
+# The shape rules at rest that are tried only where they could match, each
+# with its anchor. Keyed by the rule itself and not by its label: a rule with
+# the same label and another pattern, the pipe's, has no anchor here.
+_ANCHOR_OF_SHAPE: dict[rules.Rule, anchored.Anchor] = {
+    rule: anchored.for_url_password_at_rest()
+    for rule in rules.shape_rules(rules.Place.AT_REST)
+    if rule.label == rules.URL_SHAPE_LABEL
+}
+
 
 class NameRule(NamedTuple):
     """A credential's name, then its value: quoted in one of quote_forms, or bare.
@@ -82,6 +102,9 @@ class NameRule(NamedTuple):
 
     pattern: re.Pattern[bytes]
     quote_forms: tuple[rules.QuoteForm, ...]
+    # How the rule is tried only where it could match. None for a rule whose
+    # match can start in front of the name: it is run over the whole block.
+    anchor: anchored.Anchor | None = None
 
 
 def _quoted_group(index: int) -> str:
@@ -114,25 +137,30 @@ def _quoted_value(form: rules.QuoteForm, index: int, after_closing_quote: bytes)
     return escaped_mark + captured_value + escaped_mark + after_closing_quote
 
 
-def _name_rule(name: bytes, quote_forms: tuple[rules.QuoteForm, ...]) -> NameRule:
+def _name_rule(name: bytes, words: tuple[bytes, ...], quote_forms: tuple[rules.QuoteForm, ...]) -> NameRule:
     """Compile a name, `=`, then a value in any of quote_forms, or a bare one.
+
+    The pattern starts at the name, so the rule can be tried only at the names
+    that hold one of its words.
 
     Parameters
     ----------
     name : bytes
         The pattern for a credential's name.
+    words : tuple of bytes
+        The words of which every such name holds one.
     quote_forms : tuple of QuoteForm
         The quotings read, tried in order before the bare value.
 
     Returns
     -------
     NameRule
-        The compiled rule and its quote forms.
+        The compiled rule, its quote forms and its anchor.
     """
     quoted_alternatives = [_quoted_value(form, index, _GLUED_TAIL) for index, form in enumerate(quote_forms)]
     value_alternatives = b"|".join(quoted_alternatives + [_BARE_VALUE])
     pattern = b"(?P<name>" + name + b")=(?:" + value_alternatives + b")"
-    return NameRule(re.compile(pattern), quote_forms)
+    return NameRule(re.compile(pattern), quote_forms, anchored.for_name(words))
 
 
 def _assignment_line_rule(name: bytes, quote_forms: tuple[rules.QuoteForm, ...]) -> NameRule:
@@ -141,6 +169,10 @@ def _assignment_line_rule(name: bytes, quote_forms: tuple[rules.QuoteForm, ...])
     Anywhere else the name takes a bare value only. The conditional
     `(?(lead)...|(?!))` lets the quoted forms match only where the line's lead
     matched, at the start of a line.
+
+    The rule has no anchor: its match can start at the line's lead, in front
+    of the name, and such a file is the one place a wrong replacement costs
+    working code. It is run over the whole block.
 
     Parameters
     ----------
@@ -161,12 +193,15 @@ def _assignment_line_rule(name: bytes, quote_forms: tuple[rules.QuoteForm, ...])
     return NameRule(re.compile(pattern, re.MULTILINE), quote_forms)
 
 
-def _name_rules(
-    build: Callable[[bytes, tuple[rules.QuoteForm, ...]], NameRule],
-    quote_forms: tuple[rules.QuoteForm, ...],
-) -> tuple[NameRule, ...]:
-    """Build one rule per pattern of credential name, in the table's order."""
-    return tuple(build(name, quote_forms) for name in rules.CREDENTIAL_NAMES)
+def _name_rules(quote_forms: tuple[rules.QuoteForm, ...]) -> tuple[NameRule, ...]:
+    """Build one rule per pattern of credential name, in the table's order, each with its anchor."""
+    names_and_their_words = zip(rules.CREDENTIAL_NAMES, rules.CREDENTIAL_NAME_WORDS, strict=True)
+    return tuple(_name_rule(name, words, quote_forms) for name, words in names_and_their_words)
+
+
+def _assignment_line_rules(quote_forms: tuple[rules.QuoteForm, ...]) -> tuple[NameRule, ...]:
+    """Build one assignment-line rule per pattern of credential name, in the table's order."""
+    return tuple(_assignment_line_rule(name, quote_forms) for name in rules.CREDENTIAL_NAMES)
 
 
 class NamedValue(NamedTuple):
@@ -207,6 +242,11 @@ def read_named_value(match: re.Match[bytes], rule: NameRule) -> NamedValue:
     return NamedValue(name_and_equals + rules.NAME_MARKER, match.group("bare"), None)
 
 
+def _filled_template(match: re.Match[bytes], template: bytes) -> bytes:
+    """Fill a shape rule's replacement template from one match, as `sub` does."""
+    return match.expand(template)
+
+
 def scrub(
     data: bytes,
     shapes: tuple[rules.Rule, ...],
@@ -214,6 +254,10 @@ def scrub(
     name_rules: tuple[NameRule, ...],
 ) -> tuple[bytes, collections.Counter[str]]:
     """Scrub a block of text, and count what was replaced by kind.
+
+    Each rule replaces what its pattern, substituted over the whole block,
+    would replace. A rule with an anchor is tried only where it could match,
+    which gives the same replacements (anchored).
 
     A shape is counted under its label. A name-rule hit is counted under the
     VARIABLE'S NAME, never under `by-name`: a dry run then lists exactly which
@@ -241,7 +285,12 @@ def scrub(
     """
     counts: collections.Counter[str] = collections.Counter()
     for rule in shapes:
-        data, replaced = rule.pattern.subn(rule.replacement, data)
+        shape_anchor = _ANCHOR_OF_SHAPE.get(rule)
+        if shape_anchor is None:
+            data, replaced = rule.pattern.subn(rule.replacement, data)
+        else:
+            fill_template = functools.partial(_filled_template, template=rule.replacement)
+            data, replaced = anchored.substitute(data, shape_anchor, rule.pattern, fill_template)
         if replaced:
             counts[rule.label] += replaced
     for name_rule in name_rules:
@@ -259,7 +308,10 @@ def scrub(
             _hits[match.group("name").decode()] += 1
             return named.replacement
 
-        data = name_rule.pattern.sub(replace_value, data)
+        if name_rule.anchor is None:
+            data = name_rule.pattern.sub(replace_value, data)
+        else:
+            data, _ = anchored.substitute(data, name_rule.anchor, name_rule.pattern, replace_value)
         counts.update(hits)
     return data, counts
 
@@ -396,14 +448,14 @@ class FileMode(NamedTuple):
 JSON_LINES = FileMode(
     rules.shape_rules(rules.Place.AT_REST),
     rules.PLACEHOLDER,
-    _name_rules(_name_rule, rules.JSON_QUOTE_FORMS),
+    _name_rules(rules.JSON_QUOTE_FORMS),
     line_blocks,
     is_json_lines=True,
 )
 PLAIN_TEXT = FileMode(
     rules.text_shape_rules(),
     rules.PLACEHOLDER,
-    _name_rules(_name_rule, rules.TEXT_QUOTE_FORMS),
+    _name_rules(rules.TEXT_QUOTE_FORMS),
     text_blocks,
     is_json_lines=False,
 )
@@ -412,7 +464,7 @@ PLAIN_TEXT = FileMode(
 IN_USE_TEXT = FileMode(
     rules.text_shape_rules(),
     rules.IN_USE_PLACEHOLDER,
-    _name_rules(_assignment_line_rule, rules.TEXT_QUOTE_FORMS),
+    _assignment_line_rules(rules.TEXT_QUOTE_FORMS),
     text_blocks,
     is_json_lines=False,
 )
