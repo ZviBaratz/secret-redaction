@@ -102,7 +102,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=282
+EXPECTED_ROWS=283
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1367,6 +1367,26 @@ PY
 timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --dry-run >/dev/null 2>&1
 check "a megabyte of credential words, of PAT_, and of :// is read in seconds, not minutes" "$?" "0"
+
+# A run of credential words is one name, read once, whatever follows it. With
+# an `=` after it and no value long enough to take, a name pattern that tries
+# each word of the name in turn reads the rest of the run again from every one
+# of them: the square of the run's length, and a nightly run that stops at the
+# same file every night.
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" <<'PY' || fatal "could not write the runs of words before an assignment"
+import json, sys
+WORD_REPEATS = 200_000
+text = " ".join((
+    "TOKEN" * WORD_REPEATS + "=x and on",
+    "A_SECRET_" * (WORD_REPEATS // 2) + "=",
+    "PAT_" * WORD_REPEATS + "PAT=x",
+))
+open(sys.argv[1], "w").write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+PY
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --dry-run >/dev/null 2>&1
+check "...and so is a megabyte of credential words that ends in an assignment with no value to take" "$?" "0"
 
 # Whatever an anchor says, the search goes on from past the place its gate
 # matched. A gate that matched nothing, and an anchor that asked to look again

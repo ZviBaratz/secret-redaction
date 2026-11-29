@@ -361,9 +361,19 @@ PAT_WORD = b"PAT"
 # (base64 of zero bytes, a hex dump) and never finish a large file. It also
 # means a name need not follow whitespace: it may follow a quote, an `=` or a
 # comma, or the `n` of an escaped newline.
+#
+# THE WORD IS LOOKED FOR IN A LOOKAHEAD, and the name is then its whole run of
+# name characters, taken once. Written as "name characters, a word, name
+# characters", the pattern would try each word of the name in turn whenever
+# what follows the name does not match, and read the rest of the run again
+# from every one of them: a megabyte of one credential word after another,
+# before a value no rule takes, would cost the square of its length. The names
+# matched are the same either way: a name always runs to its `=`, so it is its
+# whole run, and all the word decides is whether there is a name at all.
 NAME_CHAR = rb"[A-Z0-9_]"
 _NAME_RUN_START = rb"(?<!" + NAME_CHAR + rb")(?=" + NAME_CHAR + rb"*=)"
-CREDENTIAL_NAME = _NAME_RUN_START + NAME_CHAR + rb"*(?:" + b"|".join(CREDENTIAL_WORDS) + rb")" + NAME_CHAR + rb"*"
+_HOLDS_A_CREDENTIAL_WORD = rb"(?=" + NAME_CHAR + rb"*(?:" + b"|".join(CREDENTIAL_WORDS) + rb"))"
+CREDENTIAL_NAME = _NAME_RUN_START + _HOLDS_A_CREDENTIAL_WORD + NAME_CHAR + rb"*"
 # PAT is a rule of its own, and it must end the name. Inside the alternation
 # above, the trailing `[A-Z0-9_]*` would absorb what follows it, and
 # `SOME_PATH=`, `MY_PATHS=` and `COMPATIBLE=` would all be redacted. Requiring
@@ -384,10 +394,16 @@ CREDENTIAL_NAME_WORDS: tuple[tuple[bytes, ...], ...] = (CREDENTIAL_WORDS, (PAT_W
 # TOML or an ini file may hold (`apiKey`, `client-secret`, `aws.secret.key`). A
 # key is only ever read right after its opening quote or at the start of its
 # line, so a PAT that is the whole key needs no look behind it.
+#
+# A key that holds a word opens with a letter and is its whole run of key
+# characters, up to the quote or the separator that ends it. The word is
+# looked for in a lookahead, as in CREDENTIAL_NAME and for the same reason.
 KEY_WORDS: tuple[bytes, ...] = (*CREDENTIAL_WORDS, b"API-KEY")
+_KEY_CHAR = rb"[A-Z0-9_.-]"
+_HOLDS_A_KEY_WORD = rb"(?=" + _KEY_CHAR + rb"*(?:" + b"|".join(KEY_WORDS) + rb"))"
 KEY_NAME = (
-    rb"(?i:(?:[A-Z][A-Z0-9_.-]*)?(?:" + b"|".join(KEY_WORDS) + rb")[A-Z0-9_.-]*"
-    rb"|(?:[A-Z][A-Z0-9_.-]*[_-])?" + PAT_WORD + rb")"
+    rb"(?i:" + _HOLDS_A_KEY_WORD + rb"[A-Z]" + _KEY_CHAR + rb"*"
+    rb"|(?:[A-Z]" + _KEY_CHAR + rb"*[_-])?" + PAT_WORD + rb")"
 )
 
 # A value shorter than this is not a credential, whatever its name suggests:

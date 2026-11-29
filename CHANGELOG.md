@@ -14,13 +14,25 @@ All notable changes to this project are documented here. The format follows
   a block each made the regex engine try a match at every byte. Each is now tried only where
   a fixed string says a match could be (`://`, a credential word, `PAT`), at the one place
   such a match would start, with its own unchanged pattern
-  (`src/secret_redaction/anchored.py`). No pattern changed. The assignment-line rules of a
-  text file in use (`file-history/`, `jobs/`) are still run over the whole block. On text that
-  is little but credential words the search is slower than before, by up to about four times:
-  a megabyte of it takes a fifth of a second.
+  (`src/secret_redaction/anchored.py`). The search changes no pattern. The assignment-line
+  rules of a text file in use (`file-history/`, `jobs/`) are still run over the whole block.
+  On text that is little but credential words the search is slower than before, by up to
+  about four times: a megabyte of it takes a fifth of a second.
 
 ### Fixed
 
+- **A line of one credential word after another could hold either tool for minutes.** A name
+  rule reads a name up to its `=` or `:`, and then its value. Its pattern tried each of a
+  credential's words in the name in turn whenever the value did not follow, and read the rest
+  of the name again from every one of them: the square of the name's length. Through the
+  filter, 80 KB of `token` repeated before `: x` took 14 seconds, and a megabyte would have
+  taken the better part of an hour. In the scrub, a megabyte of `TOKEN` before `=x` held a run
+  for minutes, at the same file every night. The word is now looked for in a lookahead and the
+  name taken once. The names matched are the same: about 530,000 generated texts give the same
+  output from the old patterns and the new, through the filter and through the scrub's three
+  ways of reading a file. Both megabytes now pass in under a second, and a row in each table
+  holds that (161 checks for the filter, from 158). `rules.CREDENTIAL_NAME` and
+  `rules.KEY_NAME` changed.
 - **A private key written with escaped newlines, cut off after a line of base64, was replaced
   only as the last line of its block.** Such a key ends where its line does, with no closing
   quote: a value in an `.env` file, say. The rule took "the end" for the end of the text it was
@@ -38,7 +50,7 @@ All notable changes to this project are documented here. The format follows
   scrub would read. It writes nothing and prints no content of a file, and having read no file
   it exits 2, never 0.
 - **20 rows in `scripts/test-scrub-transcript-secrets.sh`** for the search and its comparison
-  (282 checks in all, from 258). The search takes under half the plain one's time on ordinary
+  (283 checks in all, from 258). The search takes under half the plain one's time on ordinary
   text and on base64, and gives the same bytes and counts on hard cases in each way a file is
   read. It reads a scheme at its longest and a name of 700 characters, adds no cost of its own
   on a megabyte of one fixed string after another, and always moves on from where it last

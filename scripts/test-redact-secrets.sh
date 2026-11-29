@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=158
+EXPECTED_ROWS=161
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -394,6 +394,9 @@ check "uncovered: a command-line flag's value" \
       "$(red "mysql --password=$HEX32 -u root")" "mysql --password=$HEX32 -u root"
 check "uncovered: a query string's parameter" \
       "$(red "GET /callback?access_token=$HEX32&state=1")" "GET /callback?access_token=$HEX32&state=1"
+# A key opens with a letter. One that opens with a digit is not read, with a
+# credential's word in it or without.
+check "uncovered: a key that opens with a digit" "$(red "2fa_token: $HEX32")" "2fa_token: $HEX32"
 
 echo
 echo "=== a private key printed across lines ==="
@@ -510,6 +513,28 @@ check "…and a second pass over the output changes nothing" \
       "$("$REDACT" < "$LINES_FIXTURE" | "$REDACT" | sha256sum)" "$all_at_once"
 check "…and the fixture is not empty, so the two rows above compared something" \
       "$("$REDACT" < "$LINES_FIXTURE" | grep -c 'REDACTED')" "15"
+
+echo
+echo "=== cost: a name is read once, however many of a credential's words it holds ==="
+
+# A name rule reads a name up to the `=` or `:` after it, and then its value.
+# Written to try each of a credential's words in the name in turn, it reads the
+# rest of the name again from every one of them when the value does not
+# follow: a line of one word after another costs the square of its length, and
+# a megabyte of it holds a pipe for the better part of an hour. Three such
+# lines: a name in capitals, a key that opens its line, a quoted key.
+RUN_OF_WORDS_TIMEOUT_SECONDS=20
+"$PY" -c 'import sys
+WORD_REPEATS = 200_000
+sys.stdout.write("TOKEN" * WORD_REPEATS + "=x and on\n")
+sys.stdout.write("token" * WORD_REPEATS + ": x\n")
+sys.stdout.write(chr(34) + "secret" * WORD_REPEATS + chr(34) + ": " + chr(34) + "x" + chr(34) + "\n")' > "$T/runs-of-words.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/runs-of-words.txt" > "$T/runs-of-words.out" 2>&1
+check "a megabyte of one credential word after another, before a value, is filtered in seconds" "$?" "0"
+# The name in capitals has no floor under its value, and loses it. The two keys
+# keep a value under 8 characters.
+check "…with the one value a rule takes replaced, and the three lines kept" \
+      "$(grep -c 'REDACTED:by-name' "$T/runs-of-words.out"):$(wc -l < "$T/runs-of-words.out" | tr -d ' ')" "1:3"
 
 echo
 echo "=== the command itself ==="

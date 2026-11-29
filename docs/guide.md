@@ -403,8 +403,9 @@ Taken on one laptop (x86-64, Python 3.14), to say what the filter costs:
   credential's words in it skips the name rules, which are the slow ones.
 
 The scrub reads only what changed since its last run. Rows in its state table hold a run of
-300,000 capitals, and a megabyte of one credential word after another with nothing assigned
-after it, to seconds. Two more hold its search to under half the time of trying every rule at
+300,000 capitals, and a megabyte of one credential word after another, with an assignment
+after it and without, to seconds; a row in the filter's holds the same megabyte to seconds
+there. Two more hold the scrub's search to under half the time of trying every rule at
 every byte, on ordinary text and on base64, where it takes about a fifth. On text that is little
 but credential words the search is the slower of the two, by up to about four times.
 
@@ -413,8 +414,8 @@ but credential words the search is the slower of the two, by up to about four ti
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (158 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (282 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (161 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (283 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
