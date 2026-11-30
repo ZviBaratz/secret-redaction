@@ -421,6 +421,13 @@ Two more rows hold the scrub's search to under half the time of trying every rul
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
 credential words the search is the slower of the two, by up to about four times.
 
+On the same laptop, on three synthetic transcripts of 128 MiB each (the tracked text of a
+repository, as prose and code only, with a quarter of it base64, and with a tenth base64 and
+synthetic credentials), the scrub's search read 60 to 69 MiB per second of processor time,
+against 12 to 14 for trying every rule at every byte: 5.0 to 5.1 times as fast, with the same
+bytes and counts in every block. `scripts/compare-searches.py --discover` takes the same two
+measures over your own history, and says whether the two searches agree on it.
+
 ## Tests
 
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
