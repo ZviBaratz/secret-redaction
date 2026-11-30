@@ -54,10 +54,10 @@ All notable changes to this project are documented here. The format follows
   seconds, 88 KB thirteen, and a megabyte did not finish within its row's 20 seconds. The
   closing quote is now optional: a string that never closes is matched once, to where it
   stops, and given back as it is, so the line is read once. The output is the same: about 1.27
-  million generated texts give the same output from the old rule and the new, through the
-  filter and through the scrub's three ways of reading a file. The same 44 KB now takes a
-  hundredth of a second, and a row holds the megabyte to seconds. The scrub has no rule that
-  opens at a quote, and was not affected.
+  million generated texts give the same output from the old rule and the new, and a review
+  found no difference in about a million more, fed whole and split across calls. The same 44
+  KB now takes a hundredth of a second, and a row holds the megabyte to seconds. The scrub has
+  no rule that opens at a quote, and was not affected.
 - **A private key written with escaped newlines, cut off after a line of base64, was replaced
   only as the last line of its block.** Such a key ends where its line does, with no closing
   quote: a value in an `.env` file, say. The rule took "the end" for the end of the text it was
@@ -72,16 +72,17 @@ All notable changes to this project are documented here. The format follows
 - **`scripts/compare-searches.py`**, which scrubs every block of the files it is given both
   ways, by the scrub's search and by every rule over the whole block, and says whether the two
   gave the same bytes and counts and what each cost. `--discover` runs it over every file the
-  scrub would read. It writes nothing and prints no content of a file. When it could read no
-  file to its end, or the files it read held no block, it exits 2, never 0: a file that fails
-  partway is named and counted as unreadable, and is not taken for one compared.
+  scrub would read. It writes nothing and prints no content of a file. When no file it read to
+  its end held a block (none could be read to its end, or those that could were empty), it
+  exits 2, never 0: a file that fails partway is named and counted as unreadable, and its
+  blocks, though compared, do not make a pass.
 - **Rows for the search and its comparison** in `scripts/test-scrub-transcript-secrets.sh`.
   The search takes under half the plain one's time on ordinary text and on base64, and gives
   the same bytes and counts on hard cases in each way a file is read. It reads a scheme at its
   longest and a name of 700 characters, adds no cost of its own on a megabyte of one fixed
   string after another, and always moves on from where it last looked. The comparison is held
   to reporting a difference when there is one: a copy of the package with a broken anchor must
-  make it say so. With the rows for the fixes above, the scrub's table is at 290 checks, from
+  make it say so. With the rows for the fixes above, the scrub's table is at 291 checks, from
   258, and the filter's at 172, from 158.
 
 ## 0.1.1 - 2026-11-29

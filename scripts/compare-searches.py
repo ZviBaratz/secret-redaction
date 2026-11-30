@@ -18,20 +18,23 @@ Usage:
     compare-searches.py --discover            every file the scrub would read on this machine
 
 Prints one line of `name=value` fields:
-    files (read to their end), unreadable (files and directories), blocks,
+    files (read to their end), unreadable (files and directories), blocks
+    (every block read, those of a file that failed partway among them),
     differing_blocks, replacements (the plain search's), plain_seconds and
     scrub_seconds (processor time).
 
 Exit codes:
-    0  the two searches gave the same bytes and counts in every block read, at
-       least one file was read to its end, and at least one block was read. A
-       file or a directory that could not be read is named and counted, and
-       does not change the status while another file was read.
-    1  a block differed.
-    2  could not run: no file was named or found, no file could be read to its
-       end, the files read held no block, or the list of config dirs cannot be
-       used. Never a pass: "the same" and "I could look at nothing" must not
-       be the same answer.
+    0  the two searches gave the same bytes and counts in every block read, and
+       at least one block was read from a file read to its end. A file or a
+       directory that could not be read is named and counted, and does not
+       change the status while such a block was read.
+    1  a block differed, in any file.
+    2  could not run: no file was named or found, no file read to its end held
+       a block (none could be read to its end, or those that could were
+       empty), or the list of config dirs cannot be used. The blocks of a file
+       that failed partway are compared and counted, but are not enough for a
+       pass. Never a pass: "the same" and "I could look at nothing whole" must
+       not be the same answer.
 """
 
 from __future__ import annotations
@@ -58,6 +61,10 @@ EXIT_SAME = 0
 EXIT_DIFFERS = 1
 EXIT_COULD_NOT_RUN = 2
 
+# Why nothing was compared whole, for the line on standard error.
+NO_FILE_READ_WHOLE = "no file could be read to its end"
+NO_BLOCK_IN_FILES_READ_WHOLE = "no file read to its end held a block"
+
 ScrubOutput = tuple[bytes, collections.Counter[str]]
 
 
@@ -69,7 +76,10 @@ class Comparison:
     files: int = 0
     # Files that could not be read to their end, and directories that could not be listed.
     unreadable: int = 0
+    # Every block read, those of a file that failed partway among them.
     blocks: int = 0
+    # The blocks of the files read to their end: what was compared whole.
+    blocks_in_whole_files: int = 0
     differing_blocks: int = 0
     # What the plain search replaced.
     replacements: int = 0
@@ -262,6 +272,7 @@ def main(arguments: list[str]) -> int:
         comparison.unreadable += 1
     for path, in_use in files:
         differing_blocks_before = comparison.differing_blocks
+        blocks_before = comparison.blocks
         try:
             compare_file(path, in_use, comparison)
         except OSError as error:
@@ -269,6 +280,7 @@ def main(arguments: list[str]) -> int:
             comparison.unreadable += 1
         else:
             comparison.files += 1
+            comparison.blocks_in_whole_files += comparison.blocks - blocks_before
         # Named even when the file could not be read to its end: a block of it differed.
         if comparison.differing_blocks > differing_blocks_before:
             print("DIFFERS %s" % roots.display(path))
@@ -286,11 +298,11 @@ def main(arguments: list[str]) -> int:
     )
     if comparison.differing_blocks:
         return EXIT_DIFFERS
-    if comparison.files == 0:
-        sys.stderr.write("%s: no file could be read to its end -- nothing was compared whole\n" % PROGRAM)
-        return EXIT_COULD_NOT_RUN
-    if comparison.blocks == 0:
-        sys.stderr.write("%s: the files read held no block -- nothing was compared\n" % PROGRAM)
+    # A pass needs a block of a file read to its end. The blocks of a file that
+    # failed partway were compared, but alone they are not the file compared.
+    if comparison.blocks_in_whole_files == 0:
+        reason = NO_FILE_READ_WHOLE if comparison.files == 0 else NO_BLOCK_IN_FILES_READ_WHOLE
+        sys.stderr.write("%s: %s -- nothing was compared whole\n" % (PROGRAM, reason))
         return EXIT_COULD_NOT_RUN
     return EXIT_SAME
 

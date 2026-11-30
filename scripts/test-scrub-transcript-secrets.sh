@@ -41,8 +41,8 @@
 #                match, which must take under half the time of trying it at
 #                every byte on ordinary text, give the same bytes and counts,
 #                and add no cost of its own. scripts/compare-searches.py scrubs
-#                a block both ways, and must never say "the same" when it could
-#                look at nothing, or could read no file to its end.
+#                a block both ways, and must never say "the same" unless a
+#                file it read to its end held a block.
 #   contract     exit codes, the audit line, and nested roots.
 #   more places  prompt history, pastes, checkpoints and jobs: a root that is
 #                one file, a root read as text (a private key across real
@@ -104,7 +104,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=290
+EXPECTED_ROWS=291
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1440,15 +1440,22 @@ _file_blocks_that_reads_to_the_end = file_blocks
 
 
 def file_blocks(path, scrubbed, mode):
-    """Yield the file's first block, then fail as a disk that stopped answering would."""
+    """Yield a file's first block, then fail as a disk that stopped answering would.
+
+    An empty file has no first block, and is read to its end.
+    """
     for block in _file_blocks_that_reads_to_the_end(path, scrubbed, mode):
         yield block
-        break
-    raise OSError(5, "Input/output error")
+        raise OSError(5, "Input/output error")
 PY
 OUT="$("$PY" -I -S -B "$T/failing-read/scripts/compare-searches.py" "$SEARCH_DIR/hard.jsonl" 2>&1)"; RC_HALF_READ=$?
 check "...and so is one whose only file stopped being readable after its first block" \
       "$(tail -n 1 <<<"$OUT" | field files):$(tail -n 1 <<<"$OUT" | field unreadable):$(tail -n 1 <<<"$OUT" | field blocks):$RC_HALF_READ" "0:1:1:2"
+# Beside it, an empty file is read to its end and holds no block: the one block
+# read came from a file that was not, so nothing was compared whole.
+OUT="$("$PY" -I -S -B "$T/failing-read/scripts/compare-searches.py" "$T/empty.jsonl" "$SEARCH_DIR/hard.jsonl" 2>&1)"; RC_EMPTY_BESIDE_HALF_READ=$?
+check "...and so is an empty file beside one that stopped being readable: no file read to its end held a block" \
+      "$(tail -n 1 <<<"$OUT" | field files):$(tail -n 1 <<<"$OUT" | field unreadable):$(tail -n 1 <<<"$OUT" | field blocks):$RC_EMPTY_BESIDE_HALF_READ" "1:1:1:2"
 # A comparison that never counted a difference would pass every row above. A
 # copy of the package whose name anchor tries a name at its word, and not at
 # the start of its run, misses a name with a prefix: the copy's own comparison

@@ -413,7 +413,9 @@ to seconds:
 - a megabyte of one credential word after another: with nothing assigned after it in the scrub,
   and before a value no rule takes in both tools;
 - an indented private key cut off before its END line in the scrub, and a megabyte of blanks
-  under a key's header in both tools.
+  under a key's header in both tools;
+- a megabyte of assignments inside escaped quotes, on a line that never closes one, in the
+  filter.
 
 Two more rows hold the scrub's search to under half the time of trying every rule at every
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
@@ -425,7 +427,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (172 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (290 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (291 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

@@ -433,10 +433,11 @@ check "--shapes-only drops a key's body too" \
 # file-reading tools print one.
 check "a key printed with numbered lines loses its body too" \
       "$(printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
-# The blanks after a line's number are part of its lead, as a listing that
-# pads its lines prints them.
+# Some file-reading tools print an arrow after the number, in place of the tab.
 check "…and with an arrow after each line's number, as some file-reading tools print it" \
       "$(printf '     1→%s\n     2→%s\n     3→%s\n     4→%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
+# The blanks after a line's number are part of its lead, as a listing that
+# pads its lines prints them.
 check "…and with blanks after each line's number" \
       "$(printf '   1\t  %s\n   2\t  %s\n   3\t  %s\n   4\t  %s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
 
@@ -580,7 +581,9 @@ sys.stdout.write((chr(92) + chr(34) + "A_TOKEN=x") * ASSIGNMENTS + "\n")' > "$T/
 timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/escaped-quotes-never-closed.txt" > "$T/escaped-quotes-never-closed.out" 2>&1
 check "a megabyte of assignments inside escaped quotes, on a line that never closes one, is filtered in seconds" "$?" "0"
 # No quote closes, so no whole assignment is read: the first name's value runs
-# to the end of the line, as it did.
+# to the end of the line, as it did. A rule that replaced a string that never
+# closes would give this same line, its first value already running to the
+# line's end; the row after this one is the one that tells the two apart.
 check "…and the line comes out as before: the first value replaced, to the line's end" \
       "$(cat "$T/escaped-quotes-never-closed.out")" '\"A_TOKEN=<REDACTED:by-name>'
 # A string that never closes is no whole assignment, and is read as it was:
