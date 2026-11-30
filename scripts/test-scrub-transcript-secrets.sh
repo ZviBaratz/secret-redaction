@@ -41,8 +41,8 @@
 #                match, which must take under half the time of trying it at
 #                every byte on ordinary text, give the same bytes and counts,
 #                and add no cost of its own. scripts/compare-searches.py scrubs
-#                a block both ways, and must never say "the same" for "I could
-#                not look".
+#                a block both ways, and must never say "the same" when it could
+#                look at nothing, or could read no file to its end.
 #   contract     exit codes, the audit line, and nested roots.
 #   more places  prompt history, pastes, checkpoints and jobs: a root that is
 #                one file, a root read as text (a private key across real
@@ -104,7 +104,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=288
+EXPECTED_ROWS=290
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1240,7 +1240,7 @@ with open(directory + "/hard.txt", "w") as text_file:
 PY
 # The summary line of a comparison, and one field of it.
 compared() { "$PY" -I -S "$COMPARE" "$@" 2>&1 | tail -n 1; }
-field() { grep -o "$1=[0-9.]*" | cut -d= -f2; }
+field() { grep -o "\\b$1=[0-9.]*" | cut -d= -f2; }
 # "yes" when a comparison's summary line shows the scrub's search taking under
 # half the plain one's time. Anything else, a line that is no summary among
 # them, is not a pass.
@@ -1390,11 +1390,14 @@ timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRA
     "$SCRUB" --dry-run >/dev/null 2>&1
 check "...and so is a megabyte of credential words that ends in an assignment with no value to take" "$?" "0"
 # The same text in a plain text file, where a name rule reads real quotes too.
-fresh_text
+# In a directory of this group's own: the text roots' helpers come later.
+SEARCH_TEXT_ROOT="$SEARCH_DIR/text-root"
+mkdir -p "$SEARCH_TEXT_ROOT" || fatal "cannot create $SEARCH_TEXT_ROOT"
 "$PY" -c 'import json, sys
-sys.stdout.write(json.load(open(sys.argv[1]))["message"]["content"] + "\n")' "$ROOT/proj/s.jsonl" > "$TX/runs-of-words.txt"
+sys.stdout.write(json.load(open(sys.argv[1]))["message"]["content"] + "\n")' "$ROOT/proj/s.jsonl" > "$SEARCH_TEXT_ROOT/runs-of-words.txt"
+forget_record
 timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
-    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+    "$SCRUB" --text-root "$SEARCH_TEXT_ROOT" --dry-run >/dev/null 2>&1
 check "...and so is the same megabyte in a text file" "$?" "0"
 
 # Whatever an anchor says, the search goes on from past the place its gate
@@ -1424,6 +1427,28 @@ check "a comparison that could read no file is COULD NOT RUN (2), never 'the sam
 : > "$T/empty.jsonl"
 "$PY" -I -S "$COMPARE" "$T/empty.jsonl" >/dev/null 2>&1
 check "...and so is one whose only file is empty: it read no block" "$?" "2"
+# A file that stops being readable after its first block gave a block and was
+# not read: with no other file, nothing was compared to its end. A copy of the
+# package whose reader fails there stands in for a disk that does.
+mkdir -p "$T/failing-read/scripts" || fatal "cannot create the failing copy's directory"
+cp -R "$PACKAGE_SOURCE" "$T/failing-read/src" || fatal "could not copy the package"
+cp "$COMPARE" "$T/failing-read/scripts/" || fatal "could not copy the comparison"
+cat >> "$T/failing-read/src/secret_redaction/at_rest.py" <<'PY' || fatal "could not make the copy's reader fail"
+
+
+_file_blocks_that_reads_to_the_end = file_blocks
+
+
+def file_blocks(path, scrubbed, mode):
+    """Yield the file's first block, then fail as a disk that stopped answering would."""
+    for block in _file_blocks_that_reads_to_the_end(path, scrubbed, mode):
+        yield block
+        break
+    raise OSError(5, "Input/output error")
+PY
+OUT="$("$PY" -I -S -B "$T/failing-read/scripts/compare-searches.py" "$SEARCH_DIR/hard.jsonl" 2>&1)"; RC_HALF_READ=$?
+check "...and so is one whose only file stopped being readable after its first block" \
+      "$(tail -n 1 <<<"$OUT" | field files):$(tail -n 1 <<<"$OUT" | field unreadable):$(tail -n 1 <<<"$OUT" | field blocks):$RC_HALF_READ" "0:1:1:2"
 # A comparison that never counted a difference would pass every row above. A
 # copy of the package whose name anchor tries a name at its word, and not at
 # the start of its run, misses a name with a prefix: the copy's own comparison
@@ -1676,6 +1701,12 @@ printf '   1\t  %s\n   2\t  %s\n   3\t  %s\n   4\t  %s\n' "$PEMHDR" "$PEMB64" "$
 run_text --apply >/dev/null
 check "...and so does one with blanks after each line's number" \
       "$(grep -cF -- "$PEMB64" "$TX/numbered-and-padded.txt"):$(grep -c 'REDACTED:private-key' "$TX/numbered-and-padded.txt")" "0:1"
+# The arrow some file-reading tools print after a line number, in place of the tab.
+fresh_text
+printf '     1→%s\n     2→%s\n     3→%s\n     4→%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMFTR" > "$TX/numbered-with-arrows.txt"
+run_text --apply >/dev/null
+check "...and one whose line numbers end in an arrow" \
+      "$(grep -cF -- "$PEMB64" "$TX/numbered-with-arrows.txt"):$(grep -c 'REDACTED:private-key' "$TX/numbered-with-arrows.txt")" "0:1"
 
 fresh_text
 printf "grep -E '^SERVICE_PASSWORD=[^-a-z0-9]' .env\nAPI_TOKEN={{secrets.API_TOKEN}}\nCI_SECRET=(lookup_the_value)\nGH_TOKEN=%s\n" \

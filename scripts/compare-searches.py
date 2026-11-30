@@ -23,13 +23,15 @@ Prints one line of `name=value` fields:
     scrub_seconds (processor time).
 
 Exit codes:
-    0  the two searches gave the same bytes and counts in every block read, and
-       at least one block was read.
+    0  the two searches gave the same bytes and counts in every block read, at
+       least one file was read to its end, and at least one block was read. A
+       file or a directory that could not be read is named and counted, and
+       does not change the status while another file was read.
     1  a block differed.
-    2  could not run: no file was named or found, no block could be read (the
-       files were unreadable, or empty), or the list of config dirs cannot be
-       used. Never a pass: "the same" and "I could not look" must not be the
-       same answer.
+    2  could not run: no file was named or found, no file could be read to its
+       end, the files read held no block, or the list of config dirs cannot be
+       used. Never a pass: "the same" and "I could look at nothing" must not
+       be the same answer.
 """
 
 from __future__ import annotations
@@ -284,8 +286,11 @@ def main(arguments: list[str]) -> int:
     )
     if comparison.differing_blocks:
         return EXIT_DIFFERS
+    if comparison.files == 0:
+        sys.stderr.write("%s: no file could be read to its end -- nothing was compared whole\n" % PROGRAM)
+        return EXIT_COULD_NOT_RUN
     if comparison.blocks == 0:
-        sys.stderr.write("%s: no block could be read -- nothing was compared\n" % PROGRAM)
+        sys.stderr.write("%s: the files read held no block -- nothing was compared\n" % PROGRAM)
         return EXIT_COULD_NOT_RUN
     return EXIT_SAME
 

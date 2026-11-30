@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=167
+EXPECTED_ROWS=172
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -435,6 +435,8 @@ check "a key printed with numbered lines loses its body too" \
       "$(printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
 # The blanks after a line's number are part of its lead, as a listing that
 # pads its lines prints them.
+check "…and with an arrow after each line's number, as some file-reading tools print it" \
+      "$(printf '     1→%s\n     2→%s\n     3→%s\n     4→%s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
 check "…and with blanks after each line's number" \
       "$(printf '   1\t  %s\n   2\t  %s\n   3\t  %s\n   4\t  %s\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE")" "0"
 
@@ -449,6 +451,12 @@ check "a key in the old encrypted format loses its body, and its two header line
       "$ENCRYPTED_KEY_OUTPUT" "$(printf '%s<REDACTED:private-key>\n%s\nafter' "$RSA_KEY_HEADER" "$RSA_KEY_FOOTER")"
 check "…with a line number in front of every line too" \
       "$(printf '     1\t%s\n     2\tProc-Type: 4,ENCRYPTED\n     3\tDEK-Info: AES-128-CBC,0123ABCD\n     4\t\n     5\t%s\n     6\t%s\n' \
+          "$RSA_KEY_HEADER" "$KEY_BODY_LINE" "$RSA_KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e 'DEK-Info')" "0"
+# With arrows the blank line under the two header lines is its number and
+# nothing else: a number with a tab could pass for a line of base64, and this
+# cannot.
+check "…and with an arrow after every line's number, the blank line's among them" \
+      "$(printf '     1→%s\n     2→Proc-Type: 4,ENCRYPTED\n     3→DEK-Info: AES-128-CBC,0123ABCD\n     4→\n     5→%s\n     6→%s\n' \
           "$RSA_KEY_HEADER" "$KEY_BODY_LINE" "$RSA_KEY_FOOTER" | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e 'DEK-Info')" "0"
 # A blank line belongs to a key only right under those header lines. Under a
 # bare header it ends the key, and what follows it is kept.
@@ -560,6 +568,25 @@ check "a megabyte of blanks under a key's header, and under its Proc-Type line, 
 # Neither line of blanks is a line of a key: both are kept. The Proc-Type line goes with its key.
 check "…with both lines of blanks kept, and each header cut after its marker" \
       "$(wc -l < "$T/blanks-under-a-header.out" | tr -d ' '):$(grep -c 'REDACTED:private-key' "$T/blanks-under-a-header.out"):$(grep -c '!$' "$T/blanks-under-a-header.out")" "4:2:2"
+
+# A whole assignment inside double quotes ("NAME=a value") is read from its
+# opening quote to the next bare one. Inside JSON carried in JSON every quote
+# is an escaped one, which that reading passes over: on a line that never
+# closes, each of them opened a reading that ran to the line's end, the square
+# of the line. 88 KB of it held a pipe for thirteen seconds.
+"$PY" -c 'import sys
+ASSIGNMENTS = 100_000
+sys.stdout.write((chr(92) + chr(34) + "A_TOKEN=x") * ASSIGNMENTS + "\n")' > "$T/escaped-quotes-never-closed.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/escaped-quotes-never-closed.txt" > "$T/escaped-quotes-never-closed.out" 2>&1
+check "a megabyte of assignments inside escaped quotes, on a line that never closes one, is filtered in seconds" "$?" "0"
+# No quote closes, so no whole assignment is read: the first name's value runs
+# to the end of the line, as it did.
+check "…and the line comes out as before: the first value replaced, to the line's end" \
+      "$(cat "$T/escaped-quotes-never-closed.out")" '\"A_TOKEN=<REDACTED:by-name>'
+# A string that never closes is no whole assignment, and is read as it was:
+# the name's value is a bare one, and ends at the first blank.
+check "…and an assignment whose opening quote never closes loses a bare value, no more" \
+      "$(red '"DB_PASSWORD=opening and never closing')" '"DB_PASSWORD=<REDACTED:by-name> and never closing'
 
 echo
 echo "=== the command itself ==="

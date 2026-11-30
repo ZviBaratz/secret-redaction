@@ -54,7 +54,8 @@ from __future__ import annotations
 import os
 import re
 import sys
-from typing import BinaryIO
+from collections.abc import Callable
+from typing import BinaryIO, NamedTuple
 
 from secret_redaction import __version__, rules
 
@@ -117,7 +118,45 @@ _ESCAPED_DOUBLE_QUOTED = rb'\\"(?:' + _ESCAPABLE_FIRST_CHAR + rb'|\\[^"nr\n])(?:
 _QUOTED_VALUE = rb"(?:" + _DOUBLE_QUOTED + rb"|" + _SINGLE_QUOTED + rb"|" + _ESCAPED_DOUBLE_QUOTED + rb")"
 
 
-def _assignment_rules() -> tuple[rules.Rule, ...]:
+class AssignmentRule(NamedTuple):
+    """One rule for `NAME=value` with a name in capitals: its pattern, and what replaces a match."""
+
+    pattern: re.Pattern[bytes]
+    # A template, or a function for a rule that also matches what it leaves as it is.
+    replacement: bytes | Callable[[re.Match[bytes]], bytes]
+
+
+def _whole_assignment_replacement(match: re.Match[bytes]) -> bytes:
+    """Replace the value of a whole assignment inside quotes, when its string closes.
+
+    A STRING THAT NEVER CLOSES IS MATCHED TOO, to where it stops, and given
+    back as it is. A pattern that required the closing quote would fail there
+    and be tried again from the next quote, and inside JSON carried in JSON
+    every quote is an escaped one, which a string's reading passes over: on a
+    line with no bare quote after them, each would open a reading that ran to
+    the line's end, the square of the line. Matched once and left alone, the
+    line is read once. The quotes passed over could not have opened a string
+    that closes: each stands inside the one that did not, and would read the
+    same text to the same end.
+
+    Parameters
+    ----------
+    match : re.Match of bytes
+        A match of a whole-assignment rule.
+
+    Returns
+    -------
+    bytes
+        The opening quote, the name and its marker, then the closing quote;
+        or the match unchanged when no quote closes it.
+    """
+    closing_quote = match.group(rules.KEPT_AFTER_GROUP)
+    if not closing_quote:
+        return match.group(0)
+    return match.group(rules.KEPT_BEFORE_GROUP) + rules.NAME_MARKER + closing_quote
+
+
+def _assignment_rules() -> tuple[AssignmentRule, ...]:
     """Compile `NAME=value` for a name in capitals: a whole quoted assignment, a quoted value, a bare one.
 
     Each form runs for every name before the next form does, so that the bare
@@ -125,18 +164,20 @@ def _assignment_rules() -> tuple[rules.Rule, ...]:
 
     Returns
     -------
-    tuple of Rule
+    tuple of AssignmentRule
         The rules, in the order they run.
     """
-    compiled: list[rules.Rule] = []
+    compiled: list[AssignmentRule] = []
     for quote, value in _ASSIGNMENT_STRINGS:
         for name in rules.CREDENTIAL_NAMES:
-            pattern = rb"(?P<before>" + quote + name + rb"=)" + value + rb"(?P<after>" + quote + rb")"
-            compiled.append(rules.compile_rule(rules.NAME_LABEL, pattern, _NAME_FLAGS))
+            # The closing quote is optional: see _whole_assignment_replacement.
+            pattern = rb"(?P<before>" + quote + name + rb"=)" + value + rb"(?P<after>(?:" + quote + rb")?)"
+            compiled.append(AssignmentRule(re.compile(pattern, _NAME_FLAGS), _whole_assignment_replacement))
     for value in (_QUOTED_VALUE, _BARE_VALUE):
         for name in rules.CREDENTIAL_NAMES:
             pattern = rb"(?P<before>" + name + rb"=)" + value
-            compiled.append(rules.compile_rule(rules.NAME_LABEL, pattern, _NAME_FLAGS))
+            rule = rules.compile_rule(rules.NAME_LABEL, pattern, _NAME_FLAGS)
+            compiled.append(AssignmentRule(rule.pattern, rule.replacement))
     return tuple(compiled)
 
 
@@ -298,7 +339,7 @@ class StreamRedactor:
 
     def __init__(self, shapes_only: bool = False) -> None:
         self._shape_rules = rules.shape_rules(rules.Place.PIPE)
-        self._assignment_rules: tuple[rules.Rule, ...] = () if shapes_only else _assignment_rules()
+        self._assignment_rules: tuple[AssignmentRule, ...] = () if shapes_only else _assignment_rules()
         self._key_rules: tuple[KeyRule, ...] = () if shapes_only else _key_rules()
         self._is_inside_private_key = False
         self._is_under_an_encryption_header = False
@@ -323,11 +364,11 @@ class StreamRedactor:
 
     def _apply_rules(self, text: bytes) -> bytes:
         """Run every rule over the text, in order: shapes, then names in capitals, then keys."""
-        for rule in self._shape_rules:
-            text = rule.pattern.sub(rule.replacement, text)
+        for shape_rule in self._shape_rules:
+            text = shape_rule.pattern.sub(shape_rule.replacement, text)
         if self._assignment_rules and _may_hold_an_assignment(text):
-            for rule in self._assignment_rules:
-                text = rule.pattern.sub(rule.replacement, text)
+            for assignment_rule in self._assignment_rules:
+                text = assignment_rule.pattern.sub(assignment_rule.replacement, text)
         if self._key_rules and _may_hold_a_key(text):
             for key_rule in self._key_rules:
                 text = key_rule.redact(text)
