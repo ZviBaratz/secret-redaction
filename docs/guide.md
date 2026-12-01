@@ -421,16 +421,17 @@ to seconds:
 Others hold each tool to 64 MiB of memory over a run of 2 MiB inside each kind of quotes it
 reads, in the filter after a marker too (letters, quotes, or both), and in the scrub over 2 MiB
 of blanks before a key's line in a transcript. There the filter measured 20 to 22 MiB, and the
-scrub's scan 27 to 30 (Python 3.10 and 3.14). Each quoted run has a space halfway through it, at
-which the bare rule would stop, so that the rows also fail when the quoted rule did not read the
-run.
+scrub's scan 27 to 30 (Python 3.10 and 3.14). Each closed quoted run has a space halfway through
+it, at which the bare rule would stop, so that the rows also fail when the quoted rule did not
+read the run, and the filter's output is compared whole with what each line should become.
 
-What still costs memory for its length, measured on synthetic lines (Python 3.14): a quoted run
-costs memory for its escapes only, and a run of nothing but escapes costs 38 to 100 bytes for each
-of its bytes, by the quoting, as in v0.1.2. So does a run of escaped tabs before a key's line in a
-transcript, about 76. In the scrub a private key costs about 700 bytes for each of its lines in a
-transcript and 540 in a text file: for a key of 64-character lines, 11 and 8 bytes for each byte
-of the key, about 110 MB and 80 MB for a key of 10 MB.
+What still costs memory for its length, measured on synthetic lines: a quoted run costs memory
+for its escapes only. A run of nothing but escapes costs 38 to about 120 bytes for each of its
+bytes, by the quoting and the kind of file (Python 3.10 and 3.14), no more than in v0.1.2: the
+same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript costs about
+76 (3.14). In the scrub a private key costs about 700 bytes for each of its lines in a transcript
+and 540 in a text file (3.14): for a key of 64-character lines, 11 and 8 bytes for each byte of
+the key, about 110 MB and 80 MB for a key of 10 MB.
 
 Two more rows hold the scrub's search to under half the time of trying every rule at every
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but

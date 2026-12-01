@@ -150,7 +150,8 @@ def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
     as plain characters with an escape now and then,
     `<plain>*(?:<escape><plain>*)*`, the only repeat with state turns once for
     each escape. A run of plain characters costs nothing, and a run of nothing
-    but escapes what it did: 38 to 100 bytes for each byte, by the quoting.
+    but escapes what it did or less: 38 to about 120 bytes for each byte, by
+    the quoting and the kind of file.
 
     THE SAME TEXT IS MATCHED, on two conditions: plain_char matches one byte,
     and every match of escape opens with a byte plain_char does not match and

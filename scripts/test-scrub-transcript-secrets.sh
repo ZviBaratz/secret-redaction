@@ -432,7 +432,7 @@ check "a value holding a JSON escape is replaced whole, and the line still parse
 
 # The escape anywhere in the value: here past its first eight characters, with
 # more of the value after it. A pattern that read no character after an escape
-# there left the whole value on disk.
+# there left the value on disk: whole, or from its first space on.
 fresh
 {
   line "env\\nGH_TOKEN=\\\"$SPACED\\\\\\\\tail$SHAPELESS\\\"\\nend"
@@ -1647,7 +1647,7 @@ check "...and every other byte of it is kept" "$(same_or_differs "$TX/env.sh" "$
 # placeholder, an escaped quote inside double quotes, and the shell's '\''.
 # The last two put each escape past the value's first eight characters, with
 # more of the value after it: a pattern that read no character after an
-# escape there left the whole value on disk.
+# escape there left the value on disk.
 SHELL_QUOTE_IDIOM="'\\''"
 fresh_text
 {

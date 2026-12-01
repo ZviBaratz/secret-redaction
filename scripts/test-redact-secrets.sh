@@ -604,7 +604,9 @@ echo "=== memory: a long quoted run is read in memory that does not grow with it
 #
 # Each closed quoted run has a space halfway through. The bare rule, which runs
 # last, stops at it, so a quoted rule that did not read the run would leave its
-# second half, and the output row fails. What follows a marker is read as one
+# second half, and the output row, which compares each line with what it should
+# become, fails. That row also holds where a marker's tail stops: before the
+# closing quote, which stays. What follows a marker is read as one
 # repeat of a character: a run of letters, a run of quotes (each quote that
 # does not close a string was an escape of its own, and cost 150 bytes for
 # each), and the two in turn.
@@ -634,27 +636,35 @@ QUOTES = chr(34) * (2 * 1024 * 1024)
 LETTERS_AND_QUOTES = ("v" + chr(34)) * (1024 * 1024)
 BACKSLASH = chr(92)
 ESCAPED_QUOTE = BACKSLASH + chr(34)
-for line in (
-    chr(34) + "A_TOKEN=" + SPACED_RUN + chr(34),
-    chr(34) + "A_TOKEN=" + RUN,
-    "A_TOKEN=" + chr(34) + SPACED_RUN + chr(34),
-    "A_TOKEN=" + chr(39) + SPACED_RUN + chr(39),
-    "A_TOKEN=" + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE,
-    chr(34) + "token" + chr(34) + ": " + chr(34) + SPACED_RUN + chr(34),
-    chr(39) + "token" + chr(39) + ": " + chr(39) + SPACED_RUN + chr(39),
-    ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE,
-    "token: " + chr(34) + SPACED_RUN + chr(34),
-    "token: " + chr(39) + SPACED_RUN + chr(39),
-    "A_TOKEN=<REDACTED:by-name>" + RUN,
-    "A_TOKEN=<REDACTED:by-name>" + QUOTES,
-    "A_TOKEN=<REDACTED:by-name>" + LETTERS_AND_QUOTES,
-):
-    sys.stdout.write(line + "\n")' > "$T/long-quoted-runs.txt"
+MARKER = "<REDACTED:by-name>"
+# Each line, and what the filter should make of it.
+LINES_AND_EXPECTED = (
+    (chr(34) + "A_TOKEN=" + SPACED_RUN + chr(34), chr(34) + "A_TOKEN=" + MARKER + chr(34)),
+    (chr(34) + "A_TOKEN=" + RUN, chr(34) + "A_TOKEN=" + MARKER),
+    ("A_TOKEN=" + chr(34) + SPACED_RUN + chr(34), "A_TOKEN=" + MARKER),
+    ("A_TOKEN=" + chr(39) + SPACED_RUN + chr(39), "A_TOKEN=" + MARKER),
+    ("A_TOKEN=" + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE, "A_TOKEN=" + MARKER),
+    (chr(34) + "token" + chr(34) + ": " + chr(34) + SPACED_RUN + chr(34),
+     chr(34) + "token" + chr(34) + ": " + chr(34) + MARKER + chr(34)),
+    (chr(39) + "token" + chr(39) + ": " + chr(39) + SPACED_RUN + chr(39),
+     chr(39) + "token" + chr(39) + ": " + chr(39) + MARKER + chr(39)),
+    (ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE,
+     ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + MARKER + ESCAPED_QUOTE),
+    ("token: " + chr(34) + SPACED_RUN + chr(34), "token: " + chr(34) + MARKER + chr(34)),
+    ("token: " + chr(39) + SPACED_RUN + chr(39), "token: " + chr(39) + MARKER + chr(39)),
+    ("A_TOKEN=" + MARKER + RUN, "A_TOKEN=" + MARKER),
+    ("A_TOKEN=" + MARKER + QUOTES, "A_TOKEN=" + MARKER + chr(34)),
+    ("A_TOKEN=" + MARKER + LETTERS_AND_QUOTES, "A_TOKEN=" + MARKER + chr(34)),
+)
+input_path, expected_path = sys.argv[1], sys.argv[2]
+with open(input_path, "w") as lines, open(expected_path, "w") as expected:
+    for line, expected_line in LINES_AND_EXPECTED:
+        lines.write(line + "\n")
+        expected.write(expected_line + "\n")' "$T/long-quoted-runs.txt" "$T/long-quoted-runs.expected"
 check "a 2 MiB run inside each kind of quotes, and of letters or quotes after a marker, is filtered in under $LONG_RUN_LIMIT_MIB MiB" \
       "$(peak_memory_of "$T/long-quoted-runs.out" "$REDACT" < "$T/long-quoted-runs.txt")" "0:within"
-check "…with each line's value replaced, and every line kept" \
-      "$(grep -c 'REDACTED:by-name' "$T/long-quoted-runs.out"):$(grep -c -e 'vvvvvvvv' -e '""""""""' -e 'v"v"v"v"' "$T/long-quoted-runs.out"):$(wc -l < "$T/long-quoted-runs.out" | tr -d ' ')" \
-      "13:0:13"
+check "…with each line just what it should become: its value replaced, a closing quote kept" \
+      "$(cmp -s "$T/long-quoted-runs.out" "$T/long-quoted-runs.expected" && echo same || echo differs)" "same"
 
 echo
 echo "=== the command itself ==="
