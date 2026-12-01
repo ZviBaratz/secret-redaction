@@ -103,7 +103,15 @@ _CLOSES_A_STRING = rb"[\"'](?=[\s\0,\]})]|$)"
 # leaves the quote the whole-assignment rule kept. Text glued to the marker is
 # still part of the value, and still goes: any character but a quote, and a
 # quote that does not close a string.
-_MARKER_TAIL = rules.run_of_units(rb"[^\s\0\"']", rb"(?!" + _CLOSES_A_STRING + rb")[\"']")
+#
+# The tail is read a byte at a time, as few bytes as it may, up to the first
+# place where whitespace, a NUL, the line's end or a closing quote follows.
+# Nothing follows the tail in its rule, so the first match is the one taken,
+# and it ends where a greedy run of those units ends: at the first byte that
+# is not one of them. A repeat of one character keeps no state for each byte.
+# A run of units kept state for every quote in a run of quotes, where each
+# quote is an escape of its own.
+_MARKER_TAIL = rb"[^\s\0]*?(?=[\s\0]|$|" + _CLOSES_A_STRING + rb")"
 _BARE_VALUE = rb"(?:" + re.escape(rules.NAME_MARKER) + _MARKER_TAIL + rb"|[^\s\0]+)"
 # A string that holds one whole assignment: its quote, and what may stand
 # between the `=` and the same quote again. A backslash escapes the next

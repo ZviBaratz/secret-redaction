@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=299
+EXPECTED_ROWS=300
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -429,6 +429,19 @@ run --apply >/dev/null
 check "a value holding a JSON escape is replaced whole, and the line still parses" \
       "$(grep -c -F -e "horse$SHAPELESS" -e "battery$SHAPELESS" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
       "0:ok"
+
+# The escape anywhere in the value: here past its first eight characters, with
+# more of the value after it. A pattern that read no character after an escape
+# there left the whole value on disk.
+fresh
+{
+  line "env\\nGH_TOKEN=\\\"$SPACED\\\\\\\\tail$SHAPELESS\\\"\\nend"
+  line "export SMTP_PASSWORD='$SPACED\\\\\\\\tail$SHAPELESS' && make"
+} > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "...and so is one whose escape stands past its first eight characters, with more after it" \
+      "$(grep -c -F -e "horse$SHAPELESS" -e "tail$SHAPELESS" "$ROOT/proj/s.jsonl"):$(grep -c 'REDACTED:by-name' "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+      "0:2:ok"
 
 # But never `\"`, which ends the value: an escape pair that took it would run
 # on to the last quote on the line.
@@ -1632,6 +1645,9 @@ check "...and every other byte of it is kept" "$(same_or_differs "$TX/env.sh" "$
 # Each line pins one form: double, single, a _PAT name, text glued to the
 # closing quote, a single-quoted value opening with what would elsewhere be a
 # placeholder, an escaped quote inside double quotes, and the shell's '\''.
+# The last two put each escape past the value's first eight characters, with
+# more of the value after it: a pattern that read no character after an
+# escape there left the whole value on disk.
 SHELL_QUOTE_IDIOM="'\\''"
 fresh_text
 {
@@ -1645,6 +1661,8 @@ fresh_text
   printf 'IDIOM_TOKEN=%s\n' "'it${SHELL_QUOTE_IDIOM}s $SPACED'"
   printf 'FIRST_TOKEN="%s" MODE="kept as it is"\n' "$SHAPELESS"
   printf 'NEXT_TOKEN='\''abcdefghij'\'''\''next one'\'' tail\n'
+  printf 'LATE_PASSWORD="%s\\"tail %s"\n' "$SPACED" "$SHAPELESS"
+  printf 'LATE_TOKEN=%s\n' "'$SPACED${SHELL_QUOTE_IDIOM}s tail $SHAPELESS'"
 } > "$TX/settings.env"
 {
   printf 'export PATH=/usr/bin\n'
@@ -1657,6 +1675,8 @@ fresh_text
   printf 'IDIOM_TOKEN='\''<REDACTED:by-name>'\''\n'
   printf 'FIRST_TOKEN="<REDACTED:by-name>" MODE="kept as it is"\n'
   printf 'NEXT_TOKEN='\''<REDACTED:by-name>'\'''\''next one'\'' tail\n'
+  printf 'LATE_PASSWORD="<REDACTED:by-name>"\n'
+  printf 'LATE_TOKEN='\''<REDACTED:by-name>'\''\n'
 } > "$T/settings.expected"
 printf 'cmd = "export GH_TOKEN=\\"%s\\" && run"\n' "$SHAPELESS" > "$TX/deploy.py"
 printf 'cmd = "export GH_TOKEN=\\"<REDACTED:by-name>\\" && run"\n' > "$T/deploy.expected"
@@ -2002,6 +2022,10 @@ echo "=== memory: a long quoted run is read in memory that does not grow with it
 # only. The scrub runs under a gibibyte of address space, so that a rule that
 # went back to keeping state per byte fails here without taking the machine's
 # memory. Its peak is read from the kernel's account of it once it has ended.
+#
+# Each quoted run has a space halfway through. A bare value stops at it, so a
+# quoted form that did not read the run would leave its second half, and the
+# row after each fails.
 LONG_RUN_LIMIT_MIB=64
 MEMORY_DIR="$T/memory"
 MEMORY_HOME="$MEMORY_DIR/home"
@@ -2022,7 +2046,7 @@ print("%d:%s" % (status, "within" if peak_mib <= limit_mib else "%d MiB" % peak_
 # quotes, in single quotes, and in escaped double quotes.
 write_long_quoted_runs() {
   "$PY" -c 'import sys
-RUN = "v" * (2 * 1024 * 1024)
+RUN = "v" * (1024 * 1024) + " " + "v" * (1024 * 1024)
 ESCAPED_QUOTE = chr(92) + chr(34)
 for line in (
     "A_TOKEN=" + chr(34) + RUN + chr(34),
@@ -2034,7 +2058,7 @@ for line in (
 fresh
 "$PY" - "$ROOT/proj/s.jsonl" "$PEMHDR" "$PEMB64" <<'PY' || fatal "could not write the transcript of long quoted runs"
 import json, sys
-RUN = "v" * (2 * 1024 * 1024)
+RUN = "v" * (1024 * 1024) + " " + "v" * (1024 * 1024)
 BLANKS = " " * (2 * 1024 * 1024)
 transcript_path, key_header, key_line = sys.argv[1:]
 contents = (

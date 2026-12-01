@@ -602,6 +602,13 @@ echo "=== memory: a long quoted run is read in memory that does not grow with it
 # state for an escape only. One line for each way the filter reads a quoted
 # value, and for what may follow a marker, each around a run of 2 MiB.
 #
+# Each closed quoted run has a space halfway through. The bare rule, which runs
+# last, stops at it, so a quoted rule that did not read the run would leave its
+# second half, and the output row fails. What follows a marker is read as one
+# repeat of a character: a run of letters, a run of quotes (each quote that
+# does not close a string was an escape of its own, and cost 150 bytes for
+# each), and the two in turn.
+#
 # The filter runs under a gibibyte of address space, so that a rule that went
 # back to keeping state per byte fails here without taking the machine's
 # memory. Its peak is read from the kernel's account of it once it has ended.
@@ -622,27 +629,32 @@ print("%d:%s" % (status, "within" if peak_mib <= limit_mib else "%d MiB" % peak_
 }
 "$PY" -c 'import sys
 RUN = "v" * (2 * 1024 * 1024)
+SPACED_RUN = "v" * (1024 * 1024) + " " + "v" * (1024 * 1024)
+QUOTES = chr(34) * (2 * 1024 * 1024)
+LETTERS_AND_QUOTES = ("v" + chr(34)) * (1024 * 1024)
 BACKSLASH = chr(92)
 ESCAPED_QUOTE = BACKSLASH + chr(34)
 for line in (
-    chr(34) + "A_TOKEN=" + RUN + chr(34),
+    chr(34) + "A_TOKEN=" + SPACED_RUN + chr(34),
     chr(34) + "A_TOKEN=" + RUN,
-    "A_TOKEN=" + chr(34) + RUN + chr(34),
-    "A_TOKEN=" + chr(39) + RUN + chr(39),
-    "A_TOKEN=" + ESCAPED_QUOTE + RUN + ESCAPED_QUOTE,
-    chr(34) + "token" + chr(34) + ": " + chr(34) + RUN + chr(34),
-    chr(39) + "token" + chr(39) + ": " + chr(39) + RUN + chr(39),
-    ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + RUN + ESCAPED_QUOTE,
-    "token: " + chr(34) + RUN + chr(34),
-    "token: " + chr(39) + RUN + chr(39),
+    "A_TOKEN=" + chr(34) + SPACED_RUN + chr(34),
+    "A_TOKEN=" + chr(39) + SPACED_RUN + chr(39),
+    "A_TOKEN=" + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE,
+    chr(34) + "token" + chr(34) + ": " + chr(34) + SPACED_RUN + chr(34),
+    chr(39) + "token" + chr(39) + ": " + chr(39) + SPACED_RUN + chr(39),
+    ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + SPACED_RUN + ESCAPED_QUOTE,
+    "token: " + chr(34) + SPACED_RUN + chr(34),
+    "token: " + chr(39) + SPACED_RUN + chr(39),
     "A_TOKEN=<REDACTED:by-name>" + RUN,
+    "A_TOKEN=<REDACTED:by-name>" + QUOTES,
+    "A_TOKEN=<REDACTED:by-name>" + LETTERS_AND_QUOTES,
 ):
     sys.stdout.write(line + "\n")' > "$T/long-quoted-runs.txt"
-check "a 2 MiB run inside each kind of quotes, and after a marker, is filtered in under $LONG_RUN_LIMIT_MIB MiB" \
+check "a 2 MiB run inside each kind of quotes, and of letters or quotes after a marker, is filtered in under $LONG_RUN_LIMIT_MIB MiB" \
       "$(peak_memory_of "$T/long-quoted-runs.out" "$REDACT" < "$T/long-quoted-runs.txt")" "0:within"
 check "…with each line's value replaced, and every line kept" \
-      "$(grep -c 'REDACTED:by-name' "$T/long-quoted-runs.out"):$(grep -c 'vvvvvvvv' "$T/long-quoted-runs.out"):$(wc -l < "$T/long-quoted-runs.out" | tr -d ' ')" \
-      "11:0:11"
+      "$(grep -c 'REDACTED:by-name' "$T/long-quoted-runs.out"):$(grep -c -e 'vvvvvvvv' -e '""""""""' -e 'v"v"v"v"' "$T/long-quoted-runs.out"):$(wc -l < "$T/long-quoted-runs.out" | tr -d ' ')" \
+      "13:0:13"
 
 echo
 echo "=== the command itself ==="

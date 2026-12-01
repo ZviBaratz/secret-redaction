@@ -25,9 +25,12 @@ All notable changes to this project are documented here. The format follows
   in the same order: about 2.3 million generated texts give the same output from the old
   patterns and the new, through the filter and through the scrub's three ways of reading a file,
   on Python 3.10 and 3.14. The same lines now take the filter 20 to 22 MiB and the scrub 27 to
-  30, and rows in each table hold every kind of quotes to 64 MiB. Two costs remain, measured and
-  documented: a run of nothing but escapes still costs about 80 bytes for each of its bytes, and
-  in the scrub a private key's lines about 250.
+  30, and rows in each table hold every kind of quotes to 64 MiB. What a marker may have glued
+  to it in the filter is read as one repeat of a character, so a run after a marker costs no
+  memory either, whether of letters, of quotes, or of both. What remains is measured and
+  documented in the guide: a run of nothing but escapes costs 38 to 100 bytes for each of its
+  bytes, as before, and in the scrub a private key about 700 bytes for each of its lines in a
+  transcript, about a tenth more than before, and 540 in a text file.
 
 ## 0.1.2 - 2026-11-30
 

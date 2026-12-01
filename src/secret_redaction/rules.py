@@ -150,7 +150,7 @@ def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
     as plain characters with an escape now and then,
     `<plain>*(?:<escape><plain>*)*`, the only repeat with state turns once for
     each escape. A run of plain characters costs nothing, and a run of nothing
-    but escapes about half what it did.
+    but escapes what it did: 38 to 100 bytes for each byte, by the quoting.
 
     THE SAME TEXT IS MATCHED, on two conditions: plain_char matches one byte,
     and every match of escape opens with a byte plain_char does not match and
@@ -202,7 +202,8 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # block and left anywhere else.
 #
 # The indentation after a line number is spaces and escaped tabs, read as a
-# run of units (run_of_units): a line of blanks costs no memory per blank.
+# run of units (run_of_units): a space costs no memory, and an escaped tab,
+# an escape, about 76 bytes for each byte of a run of them.
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
 _JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
 _JSON_INDENTATION = run_of_units(rb"[ ]", rb"\\t")

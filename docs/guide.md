@@ -419,12 +419,18 @@ to seconds:
   filter.
 
 Others hold each tool to 64 MiB of memory over a run of 2 MiB inside each kind of quotes it
-reads, in the filter after a marker too, and in the scrub over 2 MiB of blanks before a key's
-line in a transcript. There the filter measured 20 to 22 MiB, and the scrub's scan 27 to 30
-(Python 3.10 and 3.14). A quoted run costs memory only
-for its escapes: a run of nothing but escapes costs about 80 bytes for each of its bytes. In the
-scrub a private key's lines cost about 250 bytes for each byte of the key: a key of 10 MB would
-take 2.5 GB.
+reads, in the filter after a marker too (letters, quotes, or both), and in the scrub over 2 MiB
+of blanks before a key's line in a transcript. There the filter measured 20 to 22 MiB, and the
+scrub's scan 27 to 30 (Python 3.10 and 3.14). Each quoted run has a space halfway through it, at
+which the bare rule would stop, so that the rows also fail when the quoted rule did not read the
+run.
+
+What still costs memory for its length, measured on synthetic lines (Python 3.14): a quoted run
+costs memory for its escapes only, and a run of nothing but escapes costs 38 to 100 bytes for each
+of its bytes, by the quoting, as in v0.1.2. So does a run of escaped tabs before a key's line in a
+transcript, about 76. In the scrub a private key costs about 700 bytes for each of its lines in a
+transcript and 540 in a text file: for a key of 64-character lines, 11 and 8 bytes for each byte
+of the key, about 110 MB and 80 MB for a key of 10 MB.
 
 Two more rows hold the scrub's search to under half the time of trying every rule at every
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
@@ -443,7 +449,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (174 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (299 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (300 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
