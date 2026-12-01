@@ -5,4 +5,4 @@ be printed (stream_filter), and `scrub-transcript-secrets`, which removes what
 is already on disk (scrub_cli).
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
