@@ -91,19 +91,25 @@ READ_BYTES = 64 * 1024
 
 _NAME_FLAGS = re.MULTILINE
 
+# EVERY RUN OF A QUOTED STRING IS A RUN OF UNITS (rules.run_of_units): plain
+# characters with an escape now and then. Written as a repeat of the two, it
+# cost 150 to 230 bytes of memory for each byte of the run.
+#
 # A quote that closes a string: whitespace, a separator or the end of the
 # line follows it.
 _CLOSES_A_STRING = rb"[\"'](?=[\s\0,\]})]|$)"
 # A bare value runs to whitespace or a NUL. One that is already a marker stops
 # at a quote that closes a string, so that the bare rule, which runs last,
 # leaves the quote the whole-assignment rule kept. Text glued to the marker is
-# still part of the value, and still goes.
-_BARE_VALUE = rb"(?:" + re.escape(rules.NAME_MARKER) + rb"(?:(?!" + _CLOSES_A_STRING + rb")[^\s\0])*" + rb"|[^\s\0]+)"
+# still part of the value, and still goes: any character but a quote, and a
+# quote that does not close a string.
+_MARKER_TAIL = rules.run_of_units(rb"[^\s\0\"']", rb"(?!" + _CLOSES_A_STRING + rb")[\"']")
+_BARE_VALUE = rb"(?:" + re.escape(rules.NAME_MARKER) + _MARKER_TAIL + rb"|[^\s\0]+)"
 # A string that holds one whole assignment: its quote, and what may stand
 # between the `=` and the same quote again. A backslash escapes the next
 # character inside double quotes; inside single quotes nothing is escaped.
 _ASSIGNMENT_STRINGS = (
-    (rb"\"", rb"(?:[^\"\\\n\0]|\\.)+"),
+    (rb"\"", rules.run_of_units(rb"[^\"\\\n\0]", rb"\\.", at_least=1)),
     (rb"'", rb"[^'\n\0]+"),
 )
 # What a quoted value may not open with: after such a quote comes code.
@@ -112,9 +118,11 @@ _NOT_A_VALUE_OPENER = rb"\s\"'"
 # escape unit instead. Inside single quotes a backslash is literal.
 _ESCAPABLE_FIRST_CHAR = rb"[^\\" + _NOT_A_VALUE_OPENER + rb"]"
 _LITERAL_FIRST_CHAR = rb"[^" + _NOT_A_VALUE_OPENER + rb"]"
-_DOUBLE_QUOTED = rb'"(?:' + _ESCAPABLE_FIRST_CHAR + rb'|\\.)(?:[^"\\\n]|\\.)*"'
-_SINGLE_QUOTED = rb"'(?:" + _LITERAL_FIRST_CHAR + rb"|'\\'')(?:[^'\n]|'\\'')*'"
-_ESCAPED_DOUBLE_QUOTED = rb'\\"(?:' + _ESCAPABLE_FIRST_CHAR + rb'|\\[^"nr\n])(?:[^"\\\n]|\\[^"nr\n])*\\"'
+_DOUBLE_QUOTED = rb'"(?:' + _ESCAPABLE_FIRST_CHAR + rb"|\\.)" + rules.run_of_units(rb'[^"\\\n]', rb"\\.") + rb'"'
+_SINGLE_QUOTED = rb"'(?:" + _LITERAL_FIRST_CHAR + rb"|'\\'')" + rules.run_of_units(rb"[^'\n]", rb"'\\''") + rb"'"
+_ESCAPED_DOUBLE_QUOTED = (
+    rb'\\"(?:' + _ESCAPABLE_FIRST_CHAR + rb'|\\[^"nr\n])' + rules.run_of_units(rb'[^"\\\n]', rb'\\[^"nr\n]') + rb'\\"'
+)
 _QUOTED_VALUE = rb"(?:" + _DOUBLE_QUOTED + rb"|" + _SINGLE_QUOTED + rb"|" + _ESCAPED_DOUBLE_QUOTED + rb")"
 
 
@@ -230,15 +238,15 @@ def _quoted_group(index: int) -> str:
 def _quoted_value(form: rules.QuoteForm, index: int) -> bytes:
     """Build the pattern for a value of at least VALUE_MIN_CHARS units inside one quoting."""
     escaped_mark = re.escape(form.mark)
-    units = form.value_unit + b"{%d,}" % rules.VALUE_MIN_CHARS
+    units = form.value_of_at_least(rules.VALUE_MIN_CHARS)
     return escaped_mark + b"(?P<" + _quoted_group(index).encode() + b">" + units + b")" + escaped_mark
 
 
 # How a key and a value are quoted in output: JSON, a dict's repr, and JSON
 # carried inside a JSON string. Inside a pipe's quotes a backslash escapes the
 # next character whatever the quote is.
-_OUTPUT_DOUBLE_QUOTE = rules.QuoteForm(b'"', rb'(?:[^"\\\n]|\\.)', is_literal=False)
-_OUTPUT_SINGLE_QUOTE = rules.QuoteForm(b"'", rb"(?:[^'\\\n]|\\.)", is_literal=True)
+_OUTPUT_DOUBLE_QUOTE = rules.QuoteForm(b'"', rb'[^"\\\n]', rb"\\.", is_literal=False)
+_OUTPUT_SINGLE_QUOTE = rules.QuoteForm(b"'", rb"[^'\\\n]", rb"\\.", is_literal=True)
 _OUTPUT_QUOTE_FORMS = (_OUTPUT_DOUBLE_QUOTE, _OUTPUT_SINGLE_QUOTE, rules.ESCAPED_DOUBLE_QUOTE)
 _KEY_GAP = rb"[ \t]*"
 # A bare value after a key: no quote opens it, and it ends at whitespace.

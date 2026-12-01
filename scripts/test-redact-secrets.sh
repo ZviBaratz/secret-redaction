@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=172
+EXPECTED_ROWS=174
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -590,6 +590,59 @@ check "…and the line comes out as before: the first value replaced, to the lin
 # the name's value is a bare one, and ends at the first blank.
 check "…and an assignment whose opening quote never closes loses a bare value, no more" \
       "$(red '"DB_PASSWORD=opening and never closing')" '"DB_PASSWORD=<REDACTED:by-name> and never closing'
+
+echo
+echo "=== memory: a long quoted run is read in memory that does not grow with it ==="
+
+# A quoted value is read a unit at a time: a character, or an escape. Written
+# as a repeat of the two, `(?:[^"\\\n]|\\.)*`, it made the regex engine keep
+# state for every turn until the match ended: 150 to 230 bytes of memory for
+# each byte of the value, so that one line of a 10 MB quoted run took 1.5 to
+# 2.5 GB. Read as a run of characters with an escape now and then, it keeps
+# state for an escape only. One line for each way the filter reads a quoted
+# value, and for what may follow a marker, each around a run of 2 MiB.
+#
+# The filter runs under a gibibyte of address space, so that a rule that went
+# back to keeping state per byte fails here without taking the machine's
+# memory. Its peak is read from the kernel's account of it once it has ended.
+LONG_RUN_LIMIT_MIB=64
+peak_memory_of() {
+  local output_file="$1"; shift
+  "$PY" -c 'import resource, subprocess, sys
+ADDRESS_SPACE_CAP_BYTES = 1 << 30
+KIB_PER_MIB = 1024
+limit_mib, output_path, command = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+def cap_address_space():
+    resource.setrlimit(resource.RLIMIT_AS, (ADDRESS_SPACE_CAP_BYTES, ADDRESS_SPACE_CAP_BYTES))
+with open(output_path, "wb") as output:
+    status = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL, preexec_fn=cap_address_space).returncode
+peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // KIB_PER_MIB
+print("%d:%s" % (status, "within" if peak_mib <= limit_mib else "%d MiB" % peak_mib))' \
+    "$LONG_RUN_LIMIT_MIB" "$output_file" "$@"
+}
+"$PY" -c 'import sys
+RUN = "v" * (2 * 1024 * 1024)
+BACKSLASH = chr(92)
+ESCAPED_QUOTE = BACKSLASH + chr(34)
+for line in (
+    chr(34) + "A_TOKEN=" + RUN + chr(34),
+    chr(34) + "A_TOKEN=" + RUN,
+    "A_TOKEN=" + chr(34) + RUN + chr(34),
+    "A_TOKEN=" + chr(39) + RUN + chr(39),
+    "A_TOKEN=" + ESCAPED_QUOTE + RUN + ESCAPED_QUOTE,
+    chr(34) + "token" + chr(34) + ": " + chr(34) + RUN + chr(34),
+    chr(39) + "token" + chr(39) + ": " + chr(39) + RUN + chr(39),
+    ESCAPED_QUOTE + "token" + ESCAPED_QUOTE + ": " + ESCAPED_QUOTE + RUN + ESCAPED_QUOTE,
+    "token: " + chr(34) + RUN + chr(34),
+    "token: " + chr(39) + RUN + chr(39),
+    "A_TOKEN=<REDACTED:by-name>" + RUN,
+):
+    sys.stdout.write(line + "\n")' > "$T/long-quoted-runs.txt"
+check "a 2 MiB run inside each kind of quotes, and after a marker, is filtered in under $LONG_RUN_LIMIT_MIB MiB" \
+      "$(peak_memory_of "$T/long-quoted-runs.out" "$REDACT" < "$T/long-quoted-runs.txt")" "0:within"
+check "…with each line's value replaced, and every line kept" \
+      "$(grep -c 'REDACTED:by-name' "$T/long-quoted-runs.out"):$(grep -c 'vvvvvvvv' "$T/long-quoted-runs.out"):$(wc -l < "$T/long-quoted-runs.out" | tr -d ' ')" \
+      "11:0:11"
 
 echo
 echo "=== the command itself ==="

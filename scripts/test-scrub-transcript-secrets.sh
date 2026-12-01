@@ -48,6 +48,8 @@
 #                one file, a root read as text (a private key across real
 #                lines, a binary file refused, a .jsonl still parse-checked),
 #                and the wait before a checkpoint or a job's file is touched.
+#   memory       a long quoted run, in each way a file is read, is scrubbed in
+#                memory that does not grow with the run.
 #   discovery    the config dirs: the built-in one, and the list that adds more.
 #   one table    the scrub and the filter advertise the same rules.
 #   counts       the row total, and the two numbers the guide quotes back.
@@ -104,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=291
+EXPECTED_ROWS=297
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1968,6 +1970,86 @@ printf 'this is not json at all GH_TOKEN=%s\n' "$SHAPELESS" >> "$HIST"
 run_hist --apply >/dev/null
 check "...and once refused, its old entry is not kept" "$(recorded "$HIST")" "not recorded"
 rm -f "$HIST"
+
+echo
+echo "=== memory: a long quoted run is read in memory that does not grow with it ==="
+
+# A line is held whole, however long it is. A quoted value in it is read a unit
+# at a time: a character, or an escape. Written as a repeat of the two,
+# `(?:[^"\\\n]|\\.)*`, it made the regex engine keep state for every turn until
+# the match ended: 150 to 230 bytes of memory for each byte of the value, so
+# that one line of a 10 MB quoted run took 1.5 to 2.5 GB, under a unit capped
+# at 2G. Read as a run of characters with an escape now and then, it keeps
+# state for an escape only. The blanks that lead a key's line in a transcript
+# were read the same way, a blank or an escaped tab at a time.
+#
+# Each run is 2 MiB, in every way a file is read: a transcript, a text file,
+# and a checkpoint, where a quoted value is read on a whole assignment line
+# only. The scrub runs under a gibibyte of address space, so that a rule that
+# went back to keeping state per byte fails here without taking the machine's
+# memory. Its peak is read from the kernel's account of it once it has ended.
+LONG_RUN_LIMIT_MIB=64
+MEMORY_DIR="$T/memory"
+MEMORY_HOME="$MEMORY_DIR/home"
+CHECKPOINT_DIR="$MEMORY_HOME/.claude/file-history/s1"
+peak_memory_of() {
+  "$PY" -c 'import resource, subprocess, sys
+ADDRESS_SPACE_CAP_BYTES = 1 << 30
+KIB_PER_MIB = 1024
+limit_mib, command = int(sys.argv[1]), sys.argv[2:]
+def cap_address_space():
+    resource.setrlimit(resource.RLIMIT_AS, (ADDRESS_SPACE_CAP_BYTES, ADDRESS_SPACE_CAP_BYTES))
+status = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=cap_address_space).returncode
+peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // KIB_PER_MIB
+print("%d:%s" % (status, "within" if peak_mib <= limit_mib else "%d MiB" % peak_mib))' \
+    "$LONG_RUN_LIMIT_MIB" "$@"
+}
+# Three lines for a file read as text, a run of 2 MiB in each: in double
+# quotes, in single quotes, and in escaped double quotes.
+write_long_quoted_runs() {
+  "$PY" -c 'import sys
+RUN = "v" * (2 * 1024 * 1024)
+ESCAPED_QUOTE = chr(92) + chr(34)
+for line in (
+    "A_TOKEN=" + chr(34) + RUN + chr(34),
+    "A_TOKEN=" + chr(39) + RUN + chr(39),
+    "A_TOKEN=" + ESCAPED_QUOTE + RUN + ESCAPED_QUOTE,
+):
+    sys.stdout.write(line + "\n")'
+}
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" "$PEMHDR" "$PEMB64" <<'PY' || fatal "could not write the transcript of long quoted runs"
+import json, sys
+RUN = "v" * (2 * 1024 * 1024)
+BLANKS = " " * (2 * 1024 * 1024)
+transcript_path, key_header, key_line = sys.argv[1:]
+contents = (
+    'A_TOKEN="' + RUN + '"',
+    "A_TOKEN='" + RUN + "'",
+    key_header + "\n" + BLANKS + key_line,
+)
+with open(transcript_path, "w") as transcript:
+    for content in contents:
+        transcript.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+PY
+check "a 2 MiB run inside each kind of quotes, and 2 MiB of blanks before a key's line, are scrubbed from a transcript in under $LONG_RUN_LIMIT_MIB MiB" \
+      "$(peak_memory_of env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply)" "0:within"
+check "...with each value and the key replaced, and every line still JSON" \
+      "$(grep -c 'vvvvvvvv' "$ROOT/proj/s.jsonl"):$(grep -c -e 'REDACTED:by-name' -e 'REDACTED:private-key' "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+      "0:3:ok"
+fresh_text
+write_long_quoted_runs > "$TX/long-quoted-runs.env"
+check "...and so is each kind in a text file" \
+      "$(peak_memory_of env SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" --apply)" "0:within"
+check "...with each value replaced" \
+      "$(grep -c 'vvvvvvvv' "$TX/long-quoted-runs.env"):$(grep -c 'REDACTED:by-name' "$TX/long-quoted-runs.env")" "0:3"
+forget_record
+mkdir -p "$CHECKPOINT_DIR" || fatal "cannot create $CHECKPOINT_DIR"
+write_long_quoted_runs > "$CHECKPOINT_DIR/f0@v1"
+check "...and so is each kind in a checkpoint, on a whole assignment line" \
+      "$(peak_memory_of env HOME="$MEMORY_HOME" SCRUB_TRANSCRIPT_STATE="$STATE" SCRUB_SETTLE_HOURS=0 "$SCRUB" --apply)" "0:within"
+check "...with each value replaced" \
+      "$(grep -c 'vvvvvvvv' "$CHECKPOINT_DIR/f0@v1"):$(grep -c 'REDACTED:by-name' "$CHECKPOINT_DIR/f0@v1")" "0:3"
 
 echo
 echo "=== discovery: the built-in config dir, and the list that adds more ==="

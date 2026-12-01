@@ -138,6 +138,50 @@ class Shape(NamedTuple):
 # class in them may match a newline: a rule that did could join two lines.
 LINE_SPACE = rb"[ \t\r\f\v]"
 
+
+def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
+    """Build the pattern for a run of units, each a plain character or an escape, read in constant memory.
+
+    MEMORY. Python's regex engine runs a repeat of one character by counting,
+    and keeps nothing per character. A repeat of anything else, an alternation
+    among them, keeps state for every turn until the whole match ends. Written
+    as `(?:<plain>|<escape>)*`, a run cost 150 to 230 bytes of memory for each
+    byte of it, and one line of a 10 MB quoted run took 1.5 to 2.5 GB. Written
+    as plain characters with an escape now and then,
+    `<plain>*(?:<escape><plain>*)*`, the only repeat with state turns once for
+    each escape. A run of plain characters costs nothing, and a run of nothing
+    but escapes about half what it did.
+
+    THE SAME TEXT IS MATCHED, on two conditions: plain_char matches one byte,
+    and every match of escape opens with a byte plain_char does not match and
+    has one length. Then a text is made of units in one way only, and the
+    engine tries a run's possible ends in the same order either way: every
+    end between two units, the longest first, then one unit shorter. So what
+    follows the run is tried at the same places in the same order, and the
+    pattern built around it matches what it matched before. The units required
+    first are a fixed count of the old repeat, which keeps state for that many
+    turns and no more. A lookahead for them would let the run end inside them.
+
+    Parameters
+    ----------
+    plain_char : bytes
+        A class that matches one byte, none of which opens an escape.
+    escape : bytes
+        One escape, such as `\\\\.`, of one length, opening with a byte
+        plain_char does not match.
+    at_least : int, optional
+        How many units the run must hold.
+
+    Returns
+    -------
+    bytes
+        The pattern's source.
+    """
+    unit = b"(?:" + plain_char + b"|" + escape + b")"
+    required_units = unit + b"{%d}" % at_least if at_least else b""
+    return required_units + plain_char + b"*(?:" + escape + plain_char + b"*)*"
+
+
 PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
 PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY-----"
 _BASE64_RUN = rb"[A-Za-z0-9+/=]+"
@@ -156,9 +200,13 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # end of the text the pattern was handed, which is a block of the file: a key
 # cut off after a line of base64 would be replaced as the last line of its
 # block and left anywhere else.
+#
+# The indentation after a line number is spaces and escaped tabs, read as a
+# run of units (run_of_units): a line of blanks costs no memory per blank.
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
 _JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
-_JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + rb"(?:[ ]|\\t)*"
+_JSON_INDENTATION = run_of_units(rb"[ ]", rb"\\t")
+_JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + _JSON_INDENTATION
 _JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|\r?(?m:$))"
 
 # What may open a URL: a scheme of bounded length, so that a long run of
@@ -433,12 +481,30 @@ class QuoteForm(NamedTuple):
     """One way a value can be quoted: the quote as the text spells it, and what may stand inside."""
 
     mark: bytes
-    # A pattern for one unit of the value: a character, or an escape the
-    # quoting allows. VALUE_MIN_CHARS counts units.
-    value_unit: bytes
+    # A unit of the value is one plain character or one escape the quoting
+    # allows, and VALUE_MIN_CHARS counts units. The plain character is a class
+    # of single bytes; every escape opens with a byte it does not match, as
+    # run_of_units requires.
+    plain_char: bytes
+    escape: bytes
     # Nothing expands inside it, as in a shell's single quotes, so a `$` there
     # opens literal text and not a variable (OPENS_LITERAL_TEXT).
     is_literal: bool
+
+    def value_of_at_least(self, units: int) -> bytes:
+        """Build the pattern for a value inside these quotes, of at least the given number of units.
+
+        Parameters
+        ----------
+        units : int
+            How many units the value must hold.
+
+        Returns
+        -------
+        bytes
+            The pattern's source, without the quotes.
+        """
+        return run_of_units(self.plain_char, self.escape, at_least=units)
 
 
 # Inside a JSON string an unescaped `"` ENDS the string, so it is never a
@@ -449,13 +515,13 @@ class QuoteForm(NamedTuple):
 # end the line the value must close on. Pairs keep the reading aligned, so
 # `\\"` at a string's end (an escaped backslash, then the end) is never read
 # as a closing `\"`.
-ESCAPED_DOUBLE_QUOTE = QuoteForm(rb"\"", rb'(?:[^"\\\n]|\\[^"nr\n])', is_literal=False)
-JSON_SINGLE_QUOTE = QuoteForm(b"'", rb"(?:[^'\"\\\n]|\\[^\"nr\n])", is_literal=True)
+ESCAPED_DOUBLE_QUOTE = QuoteForm(rb"\"", rb'[^"\\\n]', rb'\\[^"nr\n]', is_literal=False)
+JSON_SINGLE_QUOTE = QuoteForm(b"'", rb"[^'\"\\\n]", rb"\\[^\"nr\n]", is_literal=True)
 # In a text file the quotes are real ones. Inside double quotes a backslash
 # escapes the next character, an inner \" among them. Inside single quotes
 # nothing is escaped, and '\'' is the shell's way to put a ' inside.
-TEXT_DOUBLE_QUOTE = QuoteForm(b'"', rb'(?:[^"\\\n]|\\[^\n])', is_literal=False)
-TEXT_SINGLE_QUOTE = QuoteForm(b"'", rb"(?:[^'\n]|'\\'')", is_literal=True)
+TEXT_DOUBLE_QUOTE = QuoteForm(b'"', rb'[^"\\\n]', rb"\\[^\n]", is_literal=False)
+TEXT_SINGLE_QUOTE = QuoteForm(b"'", rb"[^'\n]", rb"'\\''", is_literal=True)
 JSON_QUOTE_FORMS = (ESCAPED_DOUBLE_QUOTE, JSON_SINGLE_QUOTE)
 # The escaped form is in a text file too: a JSON file, or a string literal in source.
 TEXT_QUOTE_FORMS = (ESCAPED_DOUBLE_QUOTE, TEXT_DOUBLE_QUOTE, TEXT_SINGLE_QUOTE)

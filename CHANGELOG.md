@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A long quoted value held memory in proportion to its length, in both tools.** A quoted run
+  was written as a repeat of units, each a plain character or an escape. The regex engine keeps
+  state for every turn of such a repeat until the match ends: 150 to 230 bytes for each byte of
+  the run. A line holding a 2 MiB run inside quotes took the filter to 418 MiB, and the scrub to
+  431 to 559 MiB, by the kind of file. Each run is now read as a run of plain
+  characters, then any number of escapes each followed by plain characters again
+  (`rules.run_of_units`), which keeps no state for a plain character. It matches the same text,
+  in the same order: about 2.3 million generated texts give the same output from the old
+  patterns and the new, through the filter and through the scrub's three ways of reading a file,
+  on Python 3.10 and 3.14. The same lines now take the filter 20 to 22 MiB and the scrub 27 to
+  30, and rows in each table hold every kind of quotes to 64 MiB. Two costs remain, measured and
+  documented: a run of nothing but escapes still costs about 80 bytes for each of its bytes, and
+  in the scrub a private key's lines about 250.
+
 ## 0.1.2 - 2026-11-30
 
 ### Changed

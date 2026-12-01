@@ -132,7 +132,7 @@ def _quoted_value(form: rules.QuoteForm, index: int, after_closing_quote: bytes)
     """
     escaped_mark = re.escape(form.mark)
     group_opening = b"(?P<" + _quoted_group(index).encode() + b">"
-    units = form.value_unit + b"{%d,}" % rules.VALUE_MIN_CHARS
+    units = form.value_of_at_least(rules.VALUE_MIN_CHARS)
     captured_value = group_opening + _QUOTED_VALUE_OPENER + units + b")"
     return escaped_mark + captured_value + escaped_mark + after_closing_quote
 

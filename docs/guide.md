@@ -327,7 +327,8 @@ overwrites in place. On a copy-on-write filesystem or an SSD it promises little.
 tool is built for is a later reader of the files, not forensics.
 
 Every file is read in blocks of about 1 MiB that end at a newline, so memory does not grow with
-the size of a file. A single line is held whole, however long it is.
+the size of a file. A single line is held whole, however long it is. A quoted value in it costs
+memory for each escape it holds, not for its length (see Measurements).
 
 What a rule replaces is defined by its pattern, substituted over a whole block. Most patterns
 start with a fixed string (`gho_`, `sk-ant-`), and the regex engine goes from one occurrence of
@@ -417,6 +418,14 @@ to seconds:
 - a megabyte of assignments inside escaped quotes, on a line that never closes one, in the
   filter.
 
+Others hold each tool to 64 MiB of memory over a run of 2 MiB inside each kind of quotes it
+reads, in the filter after a marker too, and in the scrub over 2 MiB of blanks before a key's
+line in a transcript. There the filter measured 20 to 22 MiB, and the scrub's scan 27 to 30
+(Python 3.10 and 3.14). A quoted run costs memory only
+for its escapes: a run of nothing but escapes costs about 80 bytes for each of its bytes. In the
+scrub a private key's lines cost about 250 bytes for each byte of the key: a key of 10 MB would
+take 2.5 GB.
+
 Two more rows hold the scrub's search to under half the time of trying every rule at every
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
 credential words the search is the slower of the two, by up to about four times.
@@ -433,8 +442,8 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (172 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (291 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (174 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (297 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
