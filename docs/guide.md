@@ -443,7 +443,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (174 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (297 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (299 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

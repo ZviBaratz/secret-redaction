@@ -18,7 +18,7 @@ root ~/.claude/history.jsonl
 root ~/.claude/paste-cache (read as text)
 would scrub ~/.claude/projects/-home-u-app/3f1c0d2e.jsonl: 4 replacement(s)
 
-DRY RUN: 1 of 212 file(s) read, 4 replacement(s); 0 unchanged since they were read clean, not read; …
+DRY RUN: 212 file(s) read, 1 of them would be rewritten, 4 replacement(s); 0 unchanged since they were read clean, not read; …
     DB_PASSWORD                      2
     OPENAI_API_KEY                   1
     github-token                     1

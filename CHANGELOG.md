@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **The scrub's summary counts each file read once.** It said "108 of 15756 file(s) read", which
+  reads as 108 files read out of 15,756. It meant 108 rewritten of the 15,756 read. It now says
+  "15756 file(s) read, 108 of them rewritten" ("would be rewritten" in a dry run). The audit
+  log's counters and `--json` are unchanged.
+
 ### Fixed
 
 - **A long quoted value held memory in proportion to its length, in both tools.** A quoted run

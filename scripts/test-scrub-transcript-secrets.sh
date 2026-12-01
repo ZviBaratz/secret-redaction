@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=297
+EXPECTED_ROWS=299
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -1504,6 +1504,20 @@ check "...exits 0" "$RC_DRY" "0"
 check "...and says what it would do" "$(grep -c 'would scrub' <<< "$OUT")" "1"
 check "...and logs mode=dry, not mode=apply" \
       "$(logline | grep -o 'mode=[a-z]*')" "mode=dry"
+
+# The summary counts each file read once, and the ones with something to replace
+# among them: "1 of 2 file(s) read" was read as one file read out of two.
+fresh
+line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"
+line "nothing here" > "$ROOT/proj/clean.jsonl"
+check "a dry run's summary counts every file read, then those it would rewrite" \
+      "$(run --dry-run | grep -o 'DRY RUN: [0-9]* file(s) read, [0-9]* of them would be rewritten')" \
+      "DRY RUN: 2 file(s) read, 1 of them would be rewritten"
+# The dry run recorded the clean file as read clean: forgotten, so the apply reads both again.
+forget_record
+check "...and an apply's, those it rewrote" \
+      "$(run --apply | grep -o 'APPLIED: [0-9]* file(s) read, [0-9]* of them rewritten')" \
+      "APPLIED: 2 file(s) read, 1 of them rewritten"
 
 fresh
 line "env\\nGH_TOKEN=$SHAPELESS\\nend" > "$ROOT/proj/s.jsonl"

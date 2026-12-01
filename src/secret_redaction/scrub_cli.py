@@ -212,15 +212,18 @@ def print_summary(counters: dict[str, int], by_kind: dict[str, int], apply: bool
         The settle time, named beside the files that wait for it.
     """
     verdict = "APPLIED" if apply else "DRY RUN"
+    # Every file read is counted once; those with something to replace are a part of them.
+    rewritten = "rewritten" if apply else "would be rewritten"
     settle_hours = settle_seconds / roots.SECONDS_PER_HOUR
     print(
-        "\n%s: %d of %d file(s) read, %d replacement(s); %d unchanged since they "
+        "\n%s: %d file(s) read, %d of them %s, %d replacement(s); %d unchanged since they "
         "were read clean, not read; %d settling (changed in the last %g h), not "
         "read yet; skipped %d; refused/rolled back %d"
         % (
             verdict,
-            counters["scrubbed"],
             counters["scanned"],
+            counters["scrubbed"],
+            rewritten,
             counters["replacements"],
             counters["unchanged"],
             counters["settling"],
