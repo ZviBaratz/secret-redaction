@@ -98,6 +98,9 @@ In a pipe whitespace is real, and a value ends at it. The name rules run in this
 5. **`name: value`** or **`name = value`** where the key opens its line, in any letter case:
    YAML, TOML, an ini file, a `.env` file in lower case.
 
+A key is one because of a credential's word it holds, and may open with a letter or a digit
+(`2fa_token: …`).
+
 | Input | Output |
 |---|---|
 | `"DB_PASSWORD=correct horse",` | `"DB_PASSWORD=<REDACTED:by-name>",` |
@@ -449,7 +452,7 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (174 checks): the filter.
+- `scripts/test-redact-secrets.sh` (177 checks): the filter.
 - `scripts/test-scrub-transcript-secrets.sh` (300 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 

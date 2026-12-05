@@ -459,18 +459,19 @@ CREDENTIAL_NAME_WORDS: tuple[tuple[bytes, ...], ...] = (CREDENTIAL_WORDS, (PAT_W
 # key is only ever read right after its opening quote or at the start of its
 # line, so a PAT that is the whole key needs no look behind it.
 #
-# A key that holds a word opens with a letter and is its whole run of key
-# characters, up to the quote or the separator that ends it. The word is
-# looked for in a lookahead, as in CREDENTIAL_NAME and for the same reason,
-# and on the same two conditions: every rule that uses a key follows it with a
-# quote, the backslash of an escaped one, a blank, `:` or `=`, none of them a
-# key character (stream_filter), and every word is made of key characters.
+# A key that holds a word opens with a letter or a digit (`2fa_token`) and is
+# its whole run of key characters, up to the quote or the separator that ends
+# it. The word is looked for in a lookahead, as in CREDENTIAL_NAME and for the
+# same reason, and on the same two conditions: every rule that uses a key
+# follows it with a quote, the backslash of an escaped one, a blank, `:` or
+# `=`, none of them a key character (stream_filter), and every word is made of
+# key characters.
 KEY_WORDS: tuple[bytes, ...] = (*CREDENTIAL_WORDS, b"API-KEY")
 _KEY_CHAR = rb"[A-Z0-9_.-]"
 _HOLDS_A_KEY_WORD = rb"(?=" + _KEY_CHAR + rb"*(?:" + b"|".join(KEY_WORDS) + rb"))"
 KEY_NAME = (
-    rb"(?i:" + _HOLDS_A_KEY_WORD + rb"[A-Z]" + _KEY_CHAR + rb"*"
-    rb"|(?:[A-Z]" + _KEY_CHAR + rb"*[_-])?" + PAT_WORD + rb")"
+    rb"(?i:" + _HOLDS_A_KEY_WORD + rb"[A-Z0-9]" + _KEY_CHAR + rb"*"
+    rb"|(?:[A-Z0-9]" + _KEY_CHAR + rb"*[_-])?" + PAT_WORD + rb")"
 )
 
 # A value shorter than this is not a credential, whatever its name suggests:

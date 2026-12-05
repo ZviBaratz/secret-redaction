@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.4 - Unreleased
+
+### Fixed
+
+- **The filter passed a key whose name opens with a digit** (`2fa_token: …`, `"2fa_token": "…"`).
+  A key is one because of a credential's word it holds, and may now open with a digit as well as
+  a letter. A name in capitals (`2FA_TOKEN=…`) was already read, and the scrub reads no key in
+  lower case.
+
 ## 0.1.3 - 2026-12-02
 
 ### Changed

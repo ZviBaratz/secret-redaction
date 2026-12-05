@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=174
+EXPECTED_ROWS=177
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -399,9 +399,14 @@ check "uncovered: a command-line flag's value" \
       "$(red "mysql --password=$HEX32 -u root")" "mysql --password=$HEX32 -u root"
 check "uncovered: a query string's parameter" \
       "$(red "GET /callback?access_token=$HEX32&state=1")" "GET /callback?access_token=$HEX32&state=1"
-# A key opens with a letter. One that opens with a digit is not read, with a
-# credential's word in it or without.
-check "uncovered: a key that opens with a digit" "$(red "2fa_token: $HEX32")" "2fa_token: $HEX32"
+# A key may open with a digit, as `2fa_token` does: it is a key because of the
+# word it holds, wherever its run starts. One with no credential's word stays.
+check "a key that opens with a digit" "$(red "2fa_token: $HEX32")" "2fa_token: <REDACTED:by-name>"
+check "...quoted, as JSON prints it" \
+      "$(red "{\"2fa_token\": \"$HEX32\"}")" '{"2fa_token": "<REDACTED:by-name>"}'
+check "...and one that ends in pat" "$(red "2fa_pat: $HEX32")" "2fa_pat: <REDACTED:by-name>"
+check "a key that opens with a digit and holds no credential's word stays" \
+      "$(red "2fa_enabled: $HEX32")" "2fa_enabled: $HEX32"
 
 echo
 echo "=== a private key printed across lines ==="
