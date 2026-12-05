@@ -8,10 +8,72 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **In a transcript, a private key whose lines end in blanks stayed on disk.** The scrub read a
+  key's line only when its base64 ran straight to the line's end. A space or an escaped tab at
+  the end of a key's line, or an escaped tab at the end of its header's, ended the key there: at
+  the header's line or the key's first line the rule matched no line and the whole key stayed,
+  END line or not; at a later line the key stayed from there on. Each line's blanks are now read
+  in front of the next line's lead, in the transcript form and in the end line it may have: any
+  spaces, and up to eight escaped tabs, since each escaped tab costs the regex engine memory.
+  A key that 0.1.3 or earlier replaced only up to such a line kept its marker right after the
+  header and its lines from there on. That marker is now read as part of the key, so the first
+  run of this version, which reads every file again, takes the rest. A line number alone, as on
+  a numbered listing's empty line, is not read as a key's line.
+- **In a plain text file, a private key cut off before its END line stayed whole.** The text
+  form of the rule needs the END line, so that a header quoted in prose is left alone. A second
+  form now follows it, for a key with no END line in its block. A key's lines are base64 alone
+  and as long as each other, 64 to 70 characters, but the last, which is shorter and may end in
+  `=` padding. So the form takes a first line of at least 40 such characters, every line of 40
+  or more in a row after it, then at most one shorter line. It keeps the header and what follows
+  the body: a setting, a second word, a heredoc's `EOF` after a key's short last line. One token
+  right under a key's full lines is taken as its last line: a word, a path, a number, a setting
+  with no value. Lines of 40 or more base64 characters under a header are read as a key's, so a
+  list of 40-character hashes there goes, with one token after it. A header with words or a short
+  word under it stays as it was. The whole form reads the marker this form leaves under a header,
+  alone on its line or with the rest of a key's line after it, so a key whose first lines were
+  taken while its file was still being written loses the rest at a later read, once its END line
+  is there. The cut-off form does not read it: what follows a key's last line stays, unless it is
+  lines of one token each (base64 characters with `=` anywhere: a word, a path, a setting such as
+  `PORT=8080`) that the key's END line closes within 256 lines of the marker, and a key cut off for
+  good keeps the lines written after its first lines were taken. A run of digits at a file's end,
+  or before a last `\r` there, is not taken as a key's last line, so a numbered listing whose write
+  stopped after a line number's digits keeps them, and a later read takes the rest of the key once
+  its END line is there. A key's own last line of digits alone at a file's end stays with them.
+- **In a plain text file, a whole private key at the file's start stayed on disk when its END
+  line had no line break after it.** A file's last line with no line break after it was read as
+  a block of its own, away from the key it ended. It is now read with the block before it, which
+  also lets a key cut off before its END line keep none of its lines at a file's end, a file of
+  `\r\n` line ends cut after a line's `\r` among them.
 - **The filter passed a key whose name opens with a digit** (`2fa_token: …`, `"2fa_token": "…"`).
   A key is one because of a credential's word it holds, and may now open with a digit as well as
   a letter. A name in capitals (`2FA_TOKEN=…`) was already read, and the scrub reads no key in
   lower case.
+
+### Changed
+
+- **A private key's lines are read up to 256, in every form at rest.** Each line read cost the
+  regex engine memory, some 300 bytes for each byte of a short line, and a transcript record is
+  not bounded by a block: 2 MiB of one-letter lines after a header cost some 600 MB. A 16384-bit
+  RSA key is about 200 lines of 64; a longer key keeps the lines past 256. In a plain text file a
+  key of more than 256 lines whose first line is under 40 characters (as when every line is) stays
+  whole, where 0.1.3 took it: the whole form stops before its END line, and the cut-off form needs
+  a first line of 40 or more. In a transcript the next read of the file takes up to 256 more; in a
+  plain text file it takes the rest when that is 256 lines or fewer and the END line follows, so a
+  key of more than 512 lines there keeps the lines past its 256th. The scrub reads a file again
+  when it changes or when a new version runs.
+
+Each change replaces only what it is meant to: 942,904 generated texts give the same output from v0.1.3
+and v0.1.4 through the filter and the scrub's three ways of reading a file, each read in blocks as
+a file is, except where one of the changes applies. Every such difference was checked to be
+exactly what v0.1.4's key forms take there, by a checker that holds a copy of the forms and runs
+them over whole texts in the scrub's order, or a digit-led key's value replaced, on Python 3.10
+and 3.14. That check finds a change that takes more or less than the forms, or other text, wherever
+its output differs from v0.1.3's; a change that takes no more than v0.1.3 did leaves no difference
+to judge, and the test rows hold those. The generated texts hold no key of more than 256 lines, no
+line ending in more than eight escaped tabs, no text ending in a lone `\r` and no key line under a
+marker, and the rows hold all four. Each output, of the generated texts and of others built around
+the marker, is read again and must not change, and a key file cut at every byte, read, completed and
+read again must read as the whole file does.
 
 ## 0.1.3 - 2026-12-02
 

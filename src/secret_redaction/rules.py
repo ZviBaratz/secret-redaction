@@ -186,6 +186,23 @@ def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
 PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
 PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY-----"
 _BASE64_RUN = rb"[A-Za-z0-9+/=]+"
+# A KEY'S LINES ARE READ UP TO KEY_LINES_MAX, in every form at rest. Each turn
+# of the repeat that reads a line keeps state, some 300 bytes for each byte of
+# a line two bytes long, and a transcript record is not bounded by a block: a
+# header followed by 2 MiB of such lines would cost some 600 MB. A 16384-bit
+# RSA key is about 200 lines of 64. A key longer than this keeps the lines past
+# it. The whole text form needs the END line right after the last line it
+# reads, so it leaves such a key to the cut-off form, or whole. The transcript
+# form needs no END line: it takes the first lines, and since it reads its own
+# marker after a header, a later read of the file takes up to as many more. In
+# a text file the cut-off form takes the first lines, and the whole form, which
+# reads the marker the cut-off form left, takes the rest at a later read if it
+# is no longer than KEY_LINES_MAX lines and its END line follows; a longer rest
+# stays. The scrub reads a file again when it changes or when a new version
+# runs. In a text file a key of more than KEY_LINES_MAX lines whose first line
+# is shorter than CUT_OFF_KEY_FULL_LINE_CHARS stays whole: the whole form stops
+# before its END line, and the cut-off form needs a full first line.
+KEY_LINES_MAX = 256
 # The arrow some file-reading tools print after a line number, as bytes.
 LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 
@@ -205,11 +222,43 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # The indentation after a line number is spaces and escaped tabs, read as a
 # run of units (run_of_units): a space costs no memory, and an escaped tab,
 # an escape, about 76 bytes for each byte of a run of them.
+#
+# A LINE MAY END IN BLANKS, spaces and escaped tabs, before its line end: a
+# key pasted from an editor, or a YAML block. Each line's blanks are read in
+# front of the next line's lead, and the last line's are left where they are.
+# Without them an escaped tab at the end of the header's line, or any blank at
+# the end of a key's line, ended the key there: at its first line, the whole
+# key stayed on disk. A blank and a line end cannot be read as each other, so
+# a line still reads one way.
+#
+# The escaped tabs are bounded, JSON_LINE_END_TABS_MAX at a line's end, where
+# the spaces are not: an escape costs memory for each one in a run, so an
+# unbounded run of them would cost memory for its length.
+# The bound keeps a line's end at a cost that does not grow; a line that ends
+# in more escaped tabs than that is not read as a key's.
+JSON_LINE_END_TABS_MAX = 8
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
 _JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
 _JSON_INDENTATION = run_of_units(rb"[ ]", rb"\\t")
-_JSON_LINE_LEAD = _JSON_NEWLINE + _JSON_LINE_NUMBER + _JSON_INDENTATION
-_JSON_KEY_LINE = _JSON_LINE_LEAD + _BASE64_RUN + rb"(?=\\[nr\"]|\"|\r?(?m:$))"
+_JSON_BLANKS = rb"[ ]*(?:\\t[ ]*){0,%d}" % JSON_LINE_END_TABS_MAX
+_JSON_LINE_END = rb"(?:\\[nr\"]|\"|\r?(?m:$))"
+_JSON_LINE_LEAD = _JSON_BLANKS + _JSON_NEWLINE + _JSON_LINE_NUMBER + _JSON_INDENTATION
+# A LINE NUMBER IS NOT A KEY'S LINE: a line read with no number may not be
+# digits followed by a number's tab or arrow. Otherwise an empty line of a
+# numbered listing (`     3\t`, then the line end) reads as a line of one
+# word that ends in a blank, and a header with no key under it loses the
+# lines of one word that follow.
+_JSON_NOT_A_LINE_NUMBER = rb"(?![0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))"
+_JSON_KEY_LINE = (
+    _JSON_LINE_LEAD + _JSON_NOT_A_LINE_NUMBER + _BASE64_RUN + rb"(?=" + _JSON_BLANKS + _JSON_LINE_END + rb")"
+)
+# A KEY AN EARLIER VERSION PARTLY REPLACED: v0.1.3 ended a key in a transcript
+# at the first line that ended in a blank, put its marker right after the
+# header, and left the lines from there on. The transcript form reads such a
+# marker as part of the key, so the next full read takes the rest. A marker
+# with no key line after it is left as it is, so the output stays a fixed point.
+# The whole text form reads the marker too: see _TEXT_EARLIER_PRIVATE_KEY_MARKER.
+_EARLIER_PRIVATE_KEY_MARKER = re.escape(marker("private-key"))
 
 # What may open a URL: a scheme of bounded length, so that a long run of
 # letters costs no more than its length. It is one first character, up to
@@ -301,8 +350,20 @@ SHAPES: tuple[Shape, ...] = (
         "private-key",
         in_a_pipe=rb"(?P<before>" + PRIVATE_KEY_BEGIN + rb").*",
         at_rest=(
-            rb"(?P<before>" + PRIVATE_KEY_BEGIN + rb")[ ]*(?:" + _JSON_KEY_LINE + rb")+"
-            rb"(?:" + _JSON_LINE_LEAD + rb"(?P<after>" + PRIVATE_KEY_END + rb"))?"
+            rb"(?P<before>"
+            + PRIVATE_KEY_BEGIN
+            + rb")"
+            + rb"(?:"
+            + _EARLIER_PRIVATE_KEY_MARKER
+            + rb")?"
+            + rb"(?:"
+            + _JSON_KEY_LINE
+            + rb"){1,%d}" % KEY_LINES_MAX
+            + rb"(?:"
+            + _JSON_LINE_LEAD
+            + rb"(?P<after>"
+            + PRIVATE_KEY_END
+            + rb"))?"
         ),
     ),
     Shape(
@@ -340,20 +401,96 @@ SHAPES: tuple[Shape, ...] = (
 # blanks and one more, and a key with no END line to stop at made the regex
 # engine try every way for every line: three to the power of a key's lines at
 # two spaces of indentation.
+#
+# The key's lines are read up to KEY_LINES_MAX, so a longer key's END line
+# comes too late for this form, which leaves it to the cut-off form below.
+#
+# A KEY THE SCRUB PARTLY REPLACED in a file read as text: the cut-off form took
+# a key's first lines, from a file still being written or past KEY_LINES_MAX,
+# and put its marker on the line under the header. This form reads that marker
+# as the key's start, alone on its line or with the rest of a line written
+# after the run right after it, so a later read takes the lines under it once
+# the key's END line is there, and the key keeps one marker. Only this form
+# reads it: it takes only lines of _BASE64_RUN (a word, a path or a setting
+# such as PORT=8080 as well as a key's line) that an END line closes within
+# KEY_LINES_MAX lines, as it would have at a first read had the key been no
+# longer. So what the cut-off form left after a key's last line stays, unless
+# such an END line closes it, and then one more read takes it. A marker with no
+# key line under it is left as it is, and the output stays a fixed point. The
+# cut-off form does not read the marker: under it, each later read would take
+# what follows a key's last line.
 LINE_NUMBER = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb")"
 KEY_LINE_LEAD = rb"[ \t]*(?:" + LINE_NUMBER + rb"[ \t]*)?"
+_TEXT_KEY_LINE_BREAK = rb"[ \t]*\r?\n" + KEY_LINE_LEAD
+_TEXT_EARLIER_PRIVATE_KEY_MARKER = rb"(?:" + _EARLIER_PRIVATE_KEY_MARKER + rb"(?:" + _TEXT_KEY_LINE_BREAK + rb")?)?"
 TEXT_PRIVATE_KEY_PATTERN = (
     rb"(?P<before>"
     + PRIVATE_KEY_BEGIN
-    + rb"[ \t]*\r?\n"
-    + KEY_LINE_LEAD
+    + _TEXT_KEY_LINE_BREAK
     + rb")"
+    + _TEXT_EARLIER_PRIVATE_KEY_MARKER
     + _BASE64_RUN
-    + rb"(?:[ \t]*\r?\n"
-    + KEY_LINE_LEAD
+    + rb"(?:"
+    + _TEXT_KEY_LINE_BREAK
     + _BASE64_RUN
-    + rb")*"
-    rb"(?=[ \t]*\r?\n" + KEY_LINE_LEAD + PRIVATE_KEY_END + rb")"
+    + rb"){0,%d}" % (KEY_LINES_MAX - 1)
+    + rb"(?="
+    + _TEXT_KEY_LINE_BREAK
+    + PRIVATE_KEY_END
+    + rb")"
+)
+
+# A KEY CUT OFF BEFORE ITS END LINE, in a file read as plain text: output that
+# stopped, a file written in part. The whole form above needs the END line and
+# leaves such a key whole, so this form runs after it and meets only a key
+# that has no END line in its block. With nothing to close it, the key's lines
+# are what tell it from a header quoted in prose, and from what follows it.
+#
+# A key's lines are base64 and nothing else, each as long as the others, 64
+# (PEM) to 70 (OpenSSH), but the last, which is shorter and may end in `=`
+# padding. So this form takes a first line of at least
+# CUT_OFF_KEY_FULL_LINE_CHARS, base64 with no `=`, then more lines as long,
+# then at most one more line: either the `=` padding of the line before, or a
+# shorter line, base64 with up to two `=` at its end. A header with words
+# under it, or a short word, stays. The lines end at the first line that is
+# not one of these. One word right under a key's full lines is taken as its
+# last line, as the filter takes a word under a header; a second stays, and so
+# does a setting (`=` inside a line) or a heredoc's EOF after a short last line.
+# A setting with no value (`MODE=`) reads as such a word with its padding. The
+# last line is not a line number with its tab or arrow, so that a numbered
+# listing's empty line under a key keeps its number, nor a line number's digits
+# at the block's end: a numbered listing whose write stopped before a number's
+# tab or arrow keeps the digits on their own line under the marker, where the
+# whole form reads them as that line's number once the rest is written.
+#
+# Every line taken is base64 to its end, blanks after it allowed: each line
+# but the last is held to that by the line break that opens the next one, and
+# the last by the lookahead, at a line end or the block's end, with a `\r`
+# before the end allowed: a file of `\r\n` line ends cut between a line's `\r`
+# and its `\n` (every block but a file's last ends in `\n`). The header is
+# kept, the body becomes one line indented as its first line was, and what
+# follows the body stays. Each lead reads one way, as above, and no full line
+# can be read as part of its neighbour: a full line holds no blank, line break
+# or `=`, which is where one ends.
+CUT_OFF_KEY_FULL_LINE_CHARS = 40
+_CUT_OFF_KEY_FULL_LINE = rb"[A-Za-z0-9+/]{%d,}" % CUT_OFF_KEY_FULL_LINE_CHARS
+_LINE_NUMBER_OR_ITS_DIGITS_AT_THE_END = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb"|\r?\Z)"
+_CUT_OFF_KEY_LAST_LINE = rb"(?!" + _LINE_NUMBER_OR_ITS_DIGITS_AT_THE_END + rb")[A-Za-z0-9+/]+={0,2}"
+TEXT_CUT_OFF_PRIVATE_KEY_PATTERN = (
+    rb"(?P<before>"
+    + PRIVATE_KEY_BEGIN
+    + _TEXT_KEY_LINE_BREAK
+    + rb")"
+    + _CUT_OFF_KEY_FULL_LINE
+    + rb"(?:"
+    + _TEXT_KEY_LINE_BREAK
+    + _CUT_OFF_KEY_FULL_LINE
+    + rb"){0,%d}" % (KEY_LINES_MAX - 2)
+    + rb"(?:={1,2}|"
+    + _TEXT_KEY_LINE_BREAK
+    + _CUT_OFF_KEY_LAST_LINE
+    + rb")?"
+    + rb"(?=[ \t]*(?:\r?\n|\r?\Z))"
 )
 PRIVATE_KEY_LABEL = "private-key"
 
@@ -379,9 +516,10 @@ def shape_rules(place: Place) -> tuple[Rule, ...]:
 def text_shape_rules() -> tuple[Rule, ...]:
     """Compile the shapes for a file at rest that is read as plain text.
 
-    These are the shapes at rest, with the text form of private-key right
-    after the JSON one. The JSON form stays: a source file can hold a key with
-    escaped newlines inside a string literal, which only that form matches.
+    These are the shapes at rest, with the text forms of private-key right
+    after the JSON one: the whole key, then a key cut off before its END line.
+    The JSON form stays: a source file can hold a key with escaped newlines
+    inside a string literal, which only that form matches.
 
     Returns
     -------
@@ -393,6 +531,7 @@ def text_shape_rules() -> tuple[Rule, ...]:
         rules.append(rule)
         if rule.label == PRIVATE_KEY_LABEL:
             rules.append(compile_rule(PRIVATE_KEY_LABEL, TEXT_PRIVATE_KEY_PATTERN))
+            rules.append(compile_rule(PRIVATE_KEY_LABEL, TEXT_CUT_OFF_PRIVATE_KEY_PATTERN))
     return tuple(rules)
 
 

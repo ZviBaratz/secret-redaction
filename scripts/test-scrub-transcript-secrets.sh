@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=300
+EXPECTED_ROWS=351
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -182,6 +182,9 @@ forget_record() { rm -rf "$STATE" && mkdir -p "$STATE"; }
 read_and_replaced() {
     logline | grep -o -e 'scanned=[0-9]*' -e 'replacements=[0-9]*' | paste -sd ' ' -
 }
+
+# Whether two files hold the same bytes.
+same_or_differs() { cmp -s "$1" "$2" && echo same || echo differs; }
 
 # "ok" only if EVERY non-blank line parses. Anything else -- a mangled record,
 # an unreadable file -- is not a pass, so the row names what it got.
@@ -316,6 +319,78 @@ for spelling in "${KEY_SPELLINGS[@]}"; do
           "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(grep -cF "<REDACTED:private-key>$PEMFTR" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
           "0:1:ok"
 done
+
+# A key's lines may end in blanks, as a key pasted from an editor or a YAML
+# block does: spaces, or a tab, escaped in a transcript. A blank before a line's
+# end must not end the key. When the first line ended in one, the rule matched
+# no line at all and the whole key stayed on disk; when a later line did, the
+# key stayed from that line on.
+KEY_SPELLINGS_WITH_BLANKS=(
+    "its lines ending in a space|$PEMHDR \\n$PEMB64 \\n$PEMB64 \\n$PEMFTR"
+    "its lines ending in an escaped tab|$PEMHDR\\t\\n$PEMB64\\t\\n$PEMB64\\t\\n$PEMFTR"
+    "only its last line ending in spaces|$PEMHDR\\n$PEMB64\\n$PEMB64  \\n$PEMFTR"
+    "numbered, its lines ending in a space|     1\\t$PEMHDR \\n     2\\t$PEMB64 \\n     3\\t$PEMB64 \\n     4\\t$PEMFTR"
+)
+for spelling in "${KEY_SPELLINGS_WITH_BLANKS[@]}"; do
+    fresh
+    line "${spelling#*|}" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "a private key in a transcript, ${spelling%%|*}, loses its body" \
+          "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(grep -cF "<REDACTED:private-key>$PEMFTR" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+          "0:1:ok"
+done
+fresh
+line "truncated key:\\n$PEMHDR\\n$PEMB64\\n$PEMB64 " > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a key cut off in a transcript, a blank after its last line, loses its body" \
+      "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:ok"
+# Two key lines, each ending in a blank: v0.1.3 took none of them, so the first
+# read must have replaced the key for the second to be a fixed point of anything.
+fresh
+line "key:\\n$PEMHDR \\n$PEMB64 \\n$PEMB64 \\n$PEMFTR\\nand prose after it" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+cp "$ROOT/proj/s.jsonl" "$T/blanks-once.jsonl"
+forget_record
+run --apply >/dev/null
+check "...and a key whose lines end in blanks, once scrubbed, is a fixed point of the next full read" \
+      "$(grep -cF -- "$PEMB64" "$T/blanks-once.jsonl"):$(same_or_differs "$ROOT/proj/s.jsonl" "$T/blanks-once.jsonl"):$(read_and_replaced)" \
+      "0:same:scanned=1 replacements=0"
+# The escaped tabs at a line's end are read up to JSON_LINE_END_TABS_MAX. A key whose lines end in
+# that many loses its body; one more, at its first line, ends the key there, and it stays whole.
+JSON_LINE_END_TABS_MAX=8
+TABS_AT_THE_BOUND="$(printf '\\t%.0s' $(seq "$JSON_LINE_END_TABS_MAX"))"
+TABS_PAST_THE_BOUND="$TABS_AT_THE_BOUND\\t"
+fresh
+line "$PEMHDR\\n$PEMB64$TABS_AT_THE_BOUND\\n$PEMB64$TABS_AT_THE_BOUND\\n$PEMFTR" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "a private key in a transcript whose lines end in $JSON_LINE_END_TABS_MAX escaped tabs loses its body" \
+      "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(grep -cF "<REDACTED:private-key>$PEMFTR" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:1:ok"
+fresh
+line "$PEMHDR\\n$PEMB64$TABS_PAST_THE_BOUND\\n$PEMB64$TABS_PAST_THE_BOUND\\n$PEMFTR" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+check "...and one whose lines end in $((JSON_LINE_END_TABS_MAX + 1)) stays whole, as documented" \
+      "$(grep -o -F -- "$PEMB64" "$ROOT/proj/s.jsonl" | wc -l):$(grep -c 'REDACTED:private-key' "$ROOT/proj/s.jsonl")" "2:0"
+# A key an earlier version partly replaced: v0.1.3 stopped at the first line that ended in a
+# blank, and left the lines from there on behind its marker. The marker right after the header is
+# read as part of the key, so the next full read takes the rest; and once taken, nothing more.
+fresh
+line "key:\\n$PEMHDR<REDACTED:private-key>\\n$PEMB64 \\n$PEMB64\\n$PEMFTR\\nand prose after it" > "$ROOT/proj/s.jsonl"
+run --apply >/dev/null
+cp "$ROOT/proj/s.jsonl" "$T/partly-replaced-once.jsonl"
+check "a key in a transcript that an earlier version partly replaced loses the rest of its lines" \
+      "$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(grep -cF -- "$PEMHDR<REDACTED:private-key>$PEMFTR" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:1:ok"
+forget_record
+run --apply >/dev/null
+check "...and the next full read changes nothing" \
+      "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/partly-replaced-once.jsonl"):$(read_and_replaced)" "same:scanned=1 replacements=0"
+# A file printed with a line number and a tab on every line: an empty line's number, followed by
+# the tab, is not a key's line. Under a header with no key, the listing stays as it is.
+fresh
+line "     1\\tTEMPLATE:\\n     2\\t$PEMHDR\\n     3\\t\\n     4\\tfoo\\n     5\\tbar = 1" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected"
+run --apply >/dev/null
+check "a numbered listing in a transcript, an empty line under a header with no key, is left alone" \
+      "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected")" "same"
 
 # What follows a header's line must look like a key's line to be taken for one:
 # base64 to the end of the line. Words after a quoted header stay.
@@ -1629,7 +1704,6 @@ fresh_text() {
 run_text() {
     SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" "$@" 2>&1
 }
-same_or_differs() { cmp -s "$1" "$2" && echo same || echo differs; }
 
 fresh_text
 printf 'export PATH=/usr/bin\nGH_TOKEN=%s\nexport EDITOR=vi\n' "$SHAPELESS" > "$TX/env.sh"
@@ -1869,6 +1943,189 @@ run_text --apply >/dev/null
 check "a key header with no key after it, last in a file, is kept when the file is rewritten" \
       "$(grep -cF "$SHAPELESS" "$TX/cut.txt"):$(tail -n 1 "$TX/cut.txt")" "0:$PEMHDR"
 
+# A key across real lines cut off before its END line: output that stopped, a
+# file written in part. Its body is replaced when its first line looks like a
+# key's: base64 and nothing else, at least CUT_OFF_KEY_FULL_LINE_CHARS long
+# (a key's lines are 64 to 70). Its later lines are taken while they are as
+# long, then at most one shorter line, as a key ends: `=` only as padding at
+# that line's end. So one word right under a key's full lines goes with it (a
+# known cost); a second word, a setting or a heredoc's EOF after a key's short
+# last line stays. The header is kept and the body becomes one marker line
+# indented as its first line was. A header quoted in prose, with words or a
+# short word under it, stays as it is.
+#
+# A file need not end in a line break: a pasted key often does not. Its last
+# line is read with the block before it, so a key at the file's start keeps
+# none of its lines.
+#
+# A key's lines are read up to KEY_LINES_MAX, in every form: the whole form
+# meets a longer key's END too late and leaves it, and the cut-off form then
+# takes its first KEY_LINES_MAX lines.
+CUT_OFF_KEY_FULL_LINE_CHARS=40
+KEY_LINES_MAX=256
+SHORT_BASE64="$(printf 'M%.0s' $(seq $((CUT_OFF_KEY_FULL_LINE_CHARS - 1))))"
+EDGE_BASE64="$(printf 'M%.0s' $(seq "$CUT_OFF_KEY_FULL_LINE_CHARS"))"
+KEY_LAST_LINE="MMMM=="
+# A full line that ends in padding: a key of one line, cut off before its END line.
+PADDED_KEY_LINE="${PEMB64:0:62}=="
+# A key line too short for the cut-off form, which a whole key with its END line may hold.
+SHORT_KEY_LINE="${PEMB64:0:32}"
+# A whole key of N lines of $PEMB64 with its END line: whole_key_of_lines N
+whole_key_of_lines() {
+    local line_index
+    printf '%s\n' "$PEMHDR"
+    for ((line_index = 0; line_index < $1; line_index++)); do printf '%s\n' "$PEMB64"; done
+    printf '%s\n' "$PEMFTR"
+}
+fresh_text
+printf 'key follows:\n%s\n%s\n%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-at-the-end.txt"
+printf 'key follows:\n%s\n%s\n%s\nand then the output stopped\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-then-prose.txt"
+printf 'tls:\n  key: |\n    %s\n    %s  \n    %s\n  other: x\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-indented.yaml"
+printf '     1\t%s\n     2\t%s\n     3\t%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-numbered.txt"
+printf '%s\r\n%s\r\n%s\r\nMODE=production\r\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-crlf.txt"
+printf '%s\n%s\n' "$PEMHDR" "$EDGE_BASE64" > "$TX/cut-off-edge.txt"
+printf '%s\n%s\n%s' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-no-final-newline.txt"
+printf '%s\n%s' "$PEMHDR" "$PEMB64" > "$TX/cut-off-one-line-no-final-newline.txt"
+printf 'key follows:\n%s\n%s\n%s' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/prose-then-cut-off-no-final-newline.txt"
+# A file of \r\n line ends cut between a key line's \r and its \n: the \r is the file's last byte.
+printf '%s\r\n%s\r\n%s\r' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-crlf-lone-cr.txt"
+printf '%s\r\n%s\r' "$PEMHDR" "$PEMB64" > "$TX/cut-off-one-line-lone-cr.txt"
+printf '%s\r\n<REDACTED:private-key>\r' "$PEMHDR" > "$T/cut-off-lone-cr.expected"
+# Lines under CUT_OFF_KEY_FULL_LINE_CHARS: only the whole form reads them, and it needs the END line.
+printf '%s\n%s\n%s\n%s' "$PEMHDR" "$SHORT_KEY_LINE" "$SHORT_KEY_LINE" "$PEMFTR" > "$TX/whole-key-no-final-newline.txt"
+printf '%s\n%s\n%s\n%s\nMM==\n%s\n' "$PEMHDR" "$SHORT_KEY_LINE" "$SHORT_KEY_LINE" "$SHORT_KEY_LINE" "$PEMFTR" > "$TX/whole-key-short-lines.txt"
+printf '     1\t%s\n     2\t%s\n     3\t%s\n     4\t\n     5\tdone\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-numbered-then-empty.txt"
+printf '%s\n%s\n%s\nPORT=8080\nHOST=example\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-then-settings.txt"
+printf '%s\n%s\n%s\nThanks\nRegards\nOps\n\nreal prose\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-then-words.txt"
+printf 'cat > deploy-key <<EOF\n%s\n%s\n%s\n%s\nEOF\nchmod 600 deploy-key\n' \
+    "$PEMHDR" "$PEMB64" "$PEMB64" "$KEY_LAST_LINE" > "$TX/cut-off-in-a-heredoc.sh"
+whole_key_of_lines "$KEY_LINES_MAX" > "$TX/whole-key-at-the-bound.txt"
+whole_key_of_lines $((KEY_LINES_MAX + 1)) > "$TX/whole-key-past-the-bound.txt"
+printf '%s\n%s\nand then it stopped\n' "$PEMHDR" "$PADDED_KEY_LINE" > "$TX/cut-off-one-padded-line.txt"
+# A line of words longer than a full line: only its blanks keep it from being taken.
+printf 'the header is:\n%s\nand then words follow it, a whole line of them\n' "$PEMHDR" > "$TX/header-then-words.txt"
+printf 'the header is:\n%s\n%s\nand more\n' "$PEMHDR" "$SHORT_BASE64" > "$TX/header-then-a-short-word.txt"
+cp "$TX/header-then-words.txt" "$T/header-then-words.expected"
+cp "$TX/header-then-a-short-word.txt" "$T/header-then-a-short-word.expected"
+run_text --apply >/dev/null
+check "a key cut off before its END line, last in a text file, loses its body" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-at-the-end.txt"):$(grep -c -e "^$PEMHDR\$" -e '^<REDACTED:private-key>$' "$TX/cut-off-at-the-end.txt")" "0:2"
+check "...and with prose after it, which stays" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-then-prose.txt"):$(grep -c -e "^$PEMHDR\$" -e '^<REDACTED:private-key>$' -e '^and then the output stopped$' "$TX/cut-off-then-prose.txt")" "0:3"
+check "...and indented, its marker indented as its first line was" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-indented.yaml"):$(grep -c -e '^    <REDACTED:private-key>$' -e '^  other: x$' "$TX/cut-off-indented.yaml")" "0:2"
+check "...and with a line number on every line" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-numbered.txt"):$(grep -c 'REDACTED:private-key' "$TX/cut-off-numbered.txt")" "0:1"
+check "...and on lines ending in \\r\\n, which keep their line ends" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-crlf.txt"):$(grep -c $'^<REDACTED:private-key>\r$' "$TX/cut-off-crlf.txt"):$(grep -c $'^MODE=production\r$' "$TX/cut-off-crlf.txt")" "0:1:1"
+check "...and with a first line of $CUT_OFF_KEY_FULL_LINE_CHARS characters" \
+      "$(grep -cF -- "$EDGE_BASE64" "$TX/cut-off-edge.txt"):$(grep -c 'REDACTED:private-key' "$TX/cut-off-edge.txt")" "0:1"
+check "...and with no line break after its last line, the file's end" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-no-final-newline.txt"):$(grep -c 'REDACTED:private-key' "$TX/cut-off-no-final-newline.txt")" "0:1"
+check "...and of one line, with no line break after it" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-one-line-no-final-newline.txt"):$(grep -c 'REDACTED:private-key' "$TX/cut-off-one-line-no-final-newline.txt")" "0:1"
+check "...and with prose before its header and no line break after its last line" \
+      "$(grep -cF -- "$PEMB64" "$TX/prose-then-cut-off-no-final-newline.txt"):$(grep -c 'REDACTED:private-key' "$TX/prose-then-cut-off-no-final-newline.txt")" "0:1"
+check "...and on lines ending in \\r\\n, the file cut after its last line's \\r, which stays" \
+      "$(same_or_differs "$TX/cut-off-crlf-lone-cr.txt" "$T/cut-off-lone-cr.expected")" "same"
+check "...and of one line, the file cut after its \\r" \
+      "$(same_or_differs "$TX/cut-off-one-line-lone-cr.txt" "$T/cut-off-lone-cr.expected")" "same"
+check "a whole key of short lines at a text file's start with no line break after its END line loses its body" \
+      "$(grep -cF -- "$SHORT_KEY_LINE" "$TX/whole-key-no-final-newline.txt"):$(grep -c 'REDACTED:private-key' "$TX/whole-key-no-final-newline.txt"):$(grep -c "^$PEMFTR\$" "$TX/whole-key-no-final-newline.txt")" "0:1:1"
+check "a cut-off key's body ends at a line that is not one run of base64: settings under it stay" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-then-settings.txt"):$(grep -c -e '^PORT=8080$' -e '^HOST=example$' "$TX/cut-off-then-settings.txt")" "0:2"
+check "...and of the words under its full lines, all but the first stay" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-then-words.txt"):$(grep -c -e '^Regards$' -e '^Ops$' -e '^$' -e '^real prose$' "$TX/cut-off-then-words.txt")" "0:4"
+check "...and a heredoc's EOF after the key's short last line stays" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-in-a-heredoc.sh"):$(grep -c "^$KEY_LAST_LINE\$" "$TX/cut-off-in-a-heredoc.sh"):$(grep -c -e '^<REDACTED:private-key>$' -e '^EOF$' -e '^chmod 600 deploy-key$' "$TX/cut-off-in-a-heredoc.sh")" "0:0:3"
+check "...and of a single full line ending in \`=\` padding" \
+      "$(grep -cF -- "$PADDED_KEY_LINE" "$TX/cut-off-one-padded-line.txt"):$(grep -c -e '^<REDACTED:private-key>$' -e '^and then it stopped$' "$TX/cut-off-one-padded-line.txt")" "0:2"
+check "a whole key of lines shorter than a cut-off key's, its END line after them, loses its body" \
+      "$(grep -cF -- "$SHORT_KEY_LINE" "$TX/whole-key-short-lines.txt"):$(grep -c -e '^MM==$' "$TX/whole-key-short-lines.txt"):$(grep -c -e '^<REDACTED:private-key>$' -e "^$PEMFTR\$" "$TX/whole-key-short-lines.txt")" "0:0:2"
+check "an empty numbered line under a cut-off key in a text file keeps its number" \
+      "$(grep -cF -- "$PEMB64" "$TX/cut-off-numbered-then-empty.txt"):$(grep -c -e $'^     4\t$' -e $'^     5\tdone$' "$TX/cut-off-numbered-then-empty.txt")" "0:2"
+check "a whole key of $KEY_LINES_MAX lines in a text file loses its body" \
+      "$(grep -cF -- "$PEMB64" "$TX/whole-key-at-the-bound.txt"):$(grep -c 'REDACTED:private-key' "$TX/whole-key-at-the-bound.txt"):$(grep -c "^$PEMFTR\$" "$TX/whole-key-at-the-bound.txt")" "0:1:1"
+check "...and one of $((KEY_LINES_MAX + 1)) loses its first $KEY_LINES_MAX, as documented" \
+      "$(grep -cF -- "$PEMB64" "$TX/whole-key-past-the-bound.txt"):$(grep -c 'REDACTED:private-key' "$TX/whole-key-past-the-bound.txt"):$(grep -c "^$PEMFTR\$" "$TX/whole-key-past-the-bound.txt")" "1:1:1"
+check "a header in a text file followed by a line of words is left alone" \
+      "$(same_or_differs "$TX/header-then-words.txt" "$T/header-then-words.expected")" "same"
+check "...and so is one followed by a word under $CUT_OFF_KEY_FULL_LINE_CHARS characters" \
+      "$(same_or_differs "$TX/header-then-a-short-word.txt" "$T/header-then-a-short-word.expected")" "same"
+cp "$TX/cut-off-then-prose.txt" "$T/cut-off-then-prose.expected"
+forget_record
+run_text --apply >/dev/null
+# The next full read takes one thing only: the rest of the key past the bound, under the marker
+# the first read left, which the whole form reads up to the key's END line. What follows a cut-off
+# key's last line stays: the cut-off form does not read the marker.
+check "...and a scrubbed cut-off key is a fixed point of the next full read, which takes only the rest of the key past the bound" \
+      "$(same_or_differs "$TX/cut-off-then-prose.txt" "$T/cut-off-then-prose.expected"):$(read_and_replaced)" "same:scanned=22 replacements=1"
+check "...the key past the bound keeping no line of it" \
+      "$(grep -cF -- "$PEMB64" "$TX/whole-key-past-the-bound.txt"):$(grep -c 'REDACTED:private-key' "$TX/whole-key-past-the-bound.txt"):$(grep -c "^$PEMFTR\$" "$TX/whole-key-past-the-bound.txt")" "0:1:1"
+forget_record
+run_text --apply >/dev/null
+check "...and a third full read changes nothing" "$(read_and_replaced)" "scanned=22 replacements=0"
+
+# A key written to a text file across a run: the run takes the lines written so far and leaves
+# its marker under the header. The whole form reads that marker as part of a key, alone on its line
+# or glued to the rest of a line written after the run, so the next run, once the file has changed
+# and the key's END line is there, takes the lines written since. In \r\n line ends the first run
+# may end after a line's \r. The cut-off form does not read the marker: a key cut off for good
+# keeps the lines under it, and what follows a cut-off key's last line stays unless the key's END
+# line closes it within 256 lines of the marker. A number under a key's full lines is its last
+# line, but digits at a file's end, or before a last \r there, are not: a write may have stopped
+# there, and a later read takes them with the END line.
+fresh_text
+HASH_LINE="$(printf 'a1b2%.0s' {1..10})"
+PEMB64_START="${PEMB64:0:30}"
+PEMB64_REST="${PEMB64:30}"
+printf 'output follows\n%s\n%s\n%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/written-across-a-run.txt"
+printf 'output follows\r\n%s\r\n%s\r\n%s\r' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/written-across-a-run-crlf.txt"
+printf 'output follows\n%s\n%s\n%s\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/written-across-a-run-short-last-line.txt"
+printf 'output follows\n%s\n%s\n%s\n%s' "$PEMHDR" "$PEMB64" "$PEMB64" "$PEMB64_START" > "$TX/written-across-a-run-inside-a-line.txt"
+printf '     1\toutput follows\n     2\t%s\n     3\t%s\n     4\t%s\n     5' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/written-across-a-run-numbered.txt"
+printf '%s\n<REDACTED:private-key>\n%s\n%s\nand then it stopped\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-under-a-marker.txt"
+printf '%s\n%s\n%s\ndone\n%s\nok\n%s\nend of log\n' "$PEMHDR" "$PEMB64" "$PEMB64" "$HASH_LINE" "$HASH_LINE" > "$TX/cut-off-then-hashes.txt"
+printf '%s\n%s\n%s\n4821\nand then it stopped\n' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-then-a-number.txt"
+printf '%s\r\n%s\r\n%s\r\n4821\r' "$PEMHDR" "$PEMB64" "$PEMB64" > "$TX/cut-off-at-digits-after-a-cr.txt"
+cp "$TX/cut-off-under-a-marker.txt" "$T/cut-off-under-a-marker.expected"
+run_text --apply >/dev/null
+printf '%s\n%s\n%s\n' "$PEMB64" "$PEMB64" "$PEMFTR" >> "$TX/written-across-a-run.txt"
+printf 'MMMM==\n%s\n' "$PEMFTR" >> "$TX/written-across-a-run-short-last-line.txt"
+printf '\n%s\r\n%s\r\n%s\r\n' "$PEMB64" "$PEMB64" "$PEMFTR" >> "$TX/written-across-a-run-crlf.txt"
+printf '%s\n%s\n%s\n' "$PEMB64_REST" "$PEMB64" "$PEMFTR" >> "$TX/written-across-a-run-inside-a-line.txt"
+printf '\t%s\n     6\t%s\n' "$PEMB64" "$PEMFTR" >> "$TX/written-across-a-run-numbered.txt"
+run_text --apply >/dev/null
+# Two more full reads, which must change nothing.
+forget_record
+run_text --apply >/dev/null
+forget_record
+run_text --apply >/dev/null
+printf 'output follows\n%s\n<REDACTED:private-key>\n%s\n' "$PEMHDR" "$PEMFTR" > "$T/written-across-a-run.expected"
+printf 'output follows\r\n%s\r\n<REDACTED:private-key>\r\n%s\r\n' "$PEMHDR" "$PEMFTR" > "$T/written-across-a-run-crlf.expected"
+printf '%s\n<REDACTED:private-key>\n%s\nok\n%s\nend of log\n' "$PEMHDR" "$HASH_LINE" "$HASH_LINE" > "$T/cut-off-then-hashes.expected"
+printf '     1\toutput follows\n     2\t%s\n     3\t<REDACTED:private-key>\n     6\t%s\n' "$PEMHDR" "$PEMFTR" > "$T/written-across-a-run-numbered.expected"
+printf '%s\n<REDACTED:private-key>\nand then it stopped\n' "$PEMHDR" > "$T/cut-off-then-a-number.expected"
+printf '%s\r\n<REDACTED:private-key>\r\n4821\r' "$PEMHDR" > "$T/cut-off-at-digits-after-a-cr.expected"
+check "a key written to a text file across a run loses, at the next run once its END line is there, the lines written after the first" \
+      "$(same_or_differs "$TX/written-across-a-run.txt" "$T/written-across-a-run.expected")" "same"
+check "...and on lines ending in \\r\\n, the first run ending after a line's \\r" \
+      "$(same_or_differs "$TX/written-across-a-run-crlf.txt" "$T/written-across-a-run-crlf.expected")" "same"
+check "...and when all that was written since is a short last line and the END line" \
+      "$(same_or_differs "$TX/written-across-a-run-short-last-line.txt" "$T/written-across-a-run.expected")" "same"
+check "...and when the first run ended inside a line, whose rest is then glued to the marker" \
+      "$(same_or_differs "$TX/written-across-a-run-inside-a-line.txt" "$T/written-across-a-run.expected")" "same"
+check "...and in a numbered listing whose first run ended after a line number's digits, before its tab" \
+      "$(same_or_differs "$TX/written-across-a-run-numbered.txt" "$T/written-across-a-run-numbered.expected")" "same"
+check "a cut-off key's lines under an earlier marker in a text file, with no END line after them, stay at every read" \
+      "$(same_or_differs "$TX/cut-off-under-a-marker.txt" "$T/cut-off-under-a-marker.expected")" "same"
+check "a cut-off key whose last line is a token, then a hash, a token and a hash: three full reads take the key and leave the rest" \
+      "$(same_or_differs "$TX/cut-off-then-hashes.txt" "$T/cut-off-then-hashes.expected")" "same"
+check "a number under a cut-off key's full lines, with prose after it, is taken as the key's last line" \
+      "$(same_or_differs "$TX/cut-off-then-a-number.txt" "$T/cut-off-then-a-number.expected")" "same"
+check "...but digits before a last \\r at the file's end stay, as at a file cut after a line's \\r" \
+      "$(same_or_differs "$TX/cut-off-at-digits-after-a-cr.txt" "$T/cut-off-at-digits-after-a-cr.expected")" "same"
+
 # Held once only: a header that opens a block is not held again, or a header
 # with no key after it would hold the rest of the file in memory.
 peak_kb_of_text_apply() {
@@ -1900,6 +2157,25 @@ else
 fi
 check "a 64 MB text file that opens on a key header and never closes it is still read in blocks" \
       "$text_growth_under_a_quarter:$(grep -cF "$SHAPELESS" "$TX/big.txt")" "1:0"
+
+# A file's last line with no newline is joined to the block before it, in one join: the pieces
+# and the block made of them are held together only while it is made. Joined in two steps, the
+# tail was held three times over, and a 32 MiB last line grew the peak by 96 MiB, not 64.
+UNTERMINATED_TAIL_MIB=32
+fresh_text
+"$PY" -c 'import sys
+BYTES_PER_MIB = 1024 * 1024
+sys.stdout.write("a first line\n" + "x" * (int(sys.argv[1]) * BYTES_PER_MIB))' \
+    "$UNTERMINATED_TAIL_MIB" > "$TX/unterminated-tail.txt"
+TAIL_TEXT_BYTES="$(stat -c %s "$TX/unterminated-tail.txt")"
+TAIL_TEXT_PEAK_KB="$(peak_kb_of_text_apply)"
+if [[ "$ONE_TEXT_PEAK_KB" =~ ^[0-9]+$ && "$TAIL_TEXT_PEAK_KB" =~ ^[0-9]+$ ]]; then
+    tail_growth_under_two_and_a_half="$(( (TAIL_TEXT_PEAK_KB - ONE_TEXT_PEAK_KB) * 1024 * 2 < TAIL_TEXT_BYTES * 5 ))"
+else
+    tail_growth_under_two_and_a_half="no measurement: $ONE_TEXT_PEAK_KB, $TAIL_TEXT_PEAK_KB"
+fi
+check "a text file whose last line of $UNTERMINATED_TAIL_MIB MiB has no newline is read in under two and a half times its size more memory than one line" \
+      "$tail_growth_under_two_and_a_half:$(read_and_replaced)" "1:scanned=1 replacements=0"
 
 fresh_text
 printf 'PNG\0\0\0 GH_TOKEN=%s \0 end' "$SHAPELESS" > "$TX/blob.bin"
@@ -2060,27 +2336,76 @@ fresh
 import json, sys
 RUN = "v" * (1024 * 1024) + " " + "v" * (1024 * 1024)
 BLANKS = " " * (2 * 1024 * 1024)
+# A tab in a JSON string is the escape \t, and the blanks at a key's line end are read up to a
+# bound: 2 MiB of them after a header, and after a key's line, must cost no more than a few.
+TABS = "\t" * (2 * 1024 * 1024)
 transcript_path, key_header, key_line = sys.argv[1:]
 contents = (
     'A_TOKEN="' + RUN + '"',
     "A_TOKEN='" + RUN + "'",
     key_header + "\n" + BLANKS + key_line,
+    key_header + TABS + " and prose",
+    key_header + "\n" + key_line + TABS + " and prose",
 )
 with open(transcript_path, "w") as transcript:
     for content in contents:
         transcript.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
 PY
-check "a 2 MiB run inside each kind of quotes, and 2 MiB of blanks before a key's line, are scrubbed from a transcript in under $LONG_RUN_LIMIT_MIB MiB" \
+check "a 2 MiB run inside each kind of quotes, 2 MiB of blanks before a key's line, and 2 MiB of escaped tabs after a header and after a key's line, are scrubbed from a transcript in under $LONG_RUN_LIMIT_MIB MiB" \
       "$(peak_memory_of env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply)" "0:within"
-check "...with each value and the key replaced, and every line still JSON" \
-      "$(grep -c 'vvvvvvvv' "$ROOT/proj/s.jsonl"):$(grep -c -e 'REDACTED:by-name' -e 'REDACTED:private-key' "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
-      "0:3:ok"
+check "...with each value and the first key replaced, the key line with escaped tabs and prose after it left, and every line still JSON" \
+      "$(grep -c 'vvvvvvvv' "$ROOT/proj/s.jsonl"):$(grep -c -e 'REDACTED:by-name' -e 'REDACTED:private-key' "$ROOT/proj/s.jsonl"):$(grep -cF -- "$PEMB64" "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" \
+      "0:3:1:ok"
+# A key's lines are read up to KEY_LINES_MAX, as each turn of the repeat that reads them keeps
+# state, and a transcript record is not bounded by a block. 2 MiB of one-letter lines after a
+# header, and of ones that end in a space, would otherwise cost some 300 bytes per byte. The
+# first KEY_LINES_MAX lines of each are taken, and the rest stay.
+ONE_LETTER_LINES=$((2 * 1024 * 1024 / 3))
+ONE_LETTER_LINES_WITH_A_BLANK=$((2 * 1024 * 1024 / 4))
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" "$PEMHDR" "$ONE_LETTER_LINES" "$ONE_LETTER_LINES_WITH_A_BLANK" <<'PY' || fatal "could not write the transcript of one-letter key lines"
+import json, sys
+transcript_path, key_header, one_letter_lines, with_a_blank = sys.argv[1:]
+contents = (key_header + "\nA" * int(one_letter_lines), key_header + "\nA " * int(with_a_blank))
+with open(transcript_path, "w") as transcript:
+    for content in contents:
+        transcript.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+PY
+check "2 MiB of one-letter key lines after a header, and of ones ending in a space, are scrubbed from a transcript in under $LONG_RUN_LIMIT_MIB MiB" \
+      "$(peak_memory_of env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --apply)" "0:within"
+check "...with the first $KEY_LINES_MAX lines of each replaced and the rest left" \
+      "$("$PY" -c 'import json, sys
+print(":".join(str(json.loads(record)["message"]["content"].count("\nA")) for record in open(sys.argv[1])))' "$ROOT/proj/s.jsonl")" \
+      "$((ONE_LETTER_LINES - KEY_LINES_MAX)):$((ONE_LETTER_LINES_WITH_A_BLANK - KEY_LINES_MAX))"
 fresh_text
 write_long_quoted_runs > "$TX/long-quoted-runs.env"
 check "...and so is each kind in a text file" \
       "$(peak_memory_of env SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" --apply)" "0:within"
 check "...with each value replaced" \
       "$(grep -c 'vvvvvvvv' "$TX/long-quoted-runs.env"):$(grep -c 'REDACTED:by-name' "$TX/long-quoted-runs.env")" "0:3"
+# A key cut off before its END line, 900 KiB of its lines in a text file, inside one block of
+# about 1 MiB: the cut-off form reads its first KEY_LINES_MAX lines, as the whole form would.
+LONG_CUT_OFF_KEY_LINES=$((900 * 1024 / 65))
+fresh_text
+"$PY" -c 'import sys
+header, key_line, key_lines = sys.argv[1:]
+sys.stdout.write(header + "\n" + (key_line + "\n") * int(key_lines) + "and then it stopped\n")' \
+    "$PEMHDR" "$PEMB64" "$LONG_CUT_OFF_KEY_LINES" > "$TX/long-cut-off-key.txt"
+check "...and so is a key of 900 KiB cut off before its END line in a text file" \
+      "$(peak_memory_of env SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" --apply)" "0:within"
+check "...with its first $KEY_LINES_MAX lines replaced, the rest left as documented, and the line after it kept" \
+      "$(grep -cF -- "$PEMB64" "$TX/long-cut-off-key.txt"):$(grep -c -e '^<REDACTED:private-key>$' -e '^and then it stopped$' "$TX/long-cut-off-key.txt")" \
+      "$((LONG_CUT_OFF_KEY_LINES - KEY_LINES_MAX)):2"
+# A header, 900 KiB of one-letter lines, then an END line, in one block: the whole form reads
+# no more than KEY_LINES_MAX of them, where each line read would cost some 260 bytes per byte.
+fresh_text
+"$PY" -c 'import sys
+header, footer = sys.argv[1:]
+ONE_LETTER_LINES = 900 * 1024 // 2
+sys.stdout.write(header + "\n" + "A\n" * ONE_LETTER_LINES + footer + "\n")' \
+    "$PEMHDR" "$PEMFTR" > "$TX/one-letter-key-lines.txt"
+check "...and so are 900 KiB of one-letter lines between a header and an END line in a text file" \
+      "$(peak_memory_of env SCRUB_TRANSCRIPT_STATE="$STATE" "$SCRUB" --text-root "$TX" --apply)" "0:within"
 forget_record
 mkdir -p "$CHECKPOINT_DIR" || fatal "cannot create $CHECKPOINT_DIR"
 write_long_quoted_runs > "$CHECKPOINT_DIR/f0@v1"

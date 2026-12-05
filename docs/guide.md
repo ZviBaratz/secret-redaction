@@ -147,7 +147,9 @@ Pinned by rows in its state table where a row can pin it:
 - a query string's parameter in lower case: `?access_token=…`;
 - a value under 8 characters after a key in lower case;
 - an AWS secret key that does not follow its name;
-- a private key whose lines carry anything but a line number or indentation in front of them.
+- a private key whose lines carry anything but a line number or indentation in front of them;
+- an armored PGP private key block, as `gpg --armor --export-secret-keys` writes it: its header
+  is not a PEM key's.
 
 It also errs the other way, on purpose:
 
@@ -233,8 +235,27 @@ file's change time, because a checkpoint keeps the modification time of the file
   whitespace in front of a name, and a newline is the two characters `\n`. So a bare value
   ends at a quote, a backslash, whitespace or a separator (`,` `;` `)` `}` `]`), and a quoted
   value (`NAME=\"…\"`, `NAME='…'`) at its closing quote.
-- **Any other file** is plain text, with the same rules, real quotes, and a form of
-  `private-key` for a key across real lines.
+- **Any other file** is plain text, with the same rules, real quotes, and two forms of
+  `private-key` for a key across real lines: a whole key, and a key cut off before its END
+  line. A key's lines are base64 alone and as long as each other, 64 to 70 characters, but
+  the last, which is shorter and may end in `=`. So the cut-off form takes a first line of at
+  least 40 such characters, every line of 40 or more in a row after it, then at most one
+  shorter line. A header quoted in prose has words under it, or a short word.
+- **A key's lines are read up to 256**, in every form at rest: each line read costs the regex
+  engine memory. A 16384-bit RSA key is about 200 lines of 64. The escaped tabs that indent a
+  line in a transcript are not bounded, and cost memory for their length (see the costs below).
+- **A marker right after a key's header is read as part of the key**: in a transcript right
+  after the header; in a plain text file under the header, alone on its line or with the rest of
+  a key's line after it, up to the key's END line. A key that 0.1.3 or earlier replaced only up
+  to a line ending in a blank in a transcript loses the rest at this version's first run, which
+  reads every file again. A key whose first lines the scrub took while its file was still being
+  written, or past 256 lines, loses up to 256 more lines when the scrub next reads its file,
+  which it does when the file changes or a new version runs; in a plain text file, only once its
+  END line follows them. What follows a cut-off key's last line stays, unless it is lines of one
+  token each (base64 characters with `=` anywhere: a word, a path, a setting such as `PORT=8080`)
+  that the key's END line closes within 256 lines of the marker.
+- **A key's lines may end in blanks**, in either kind of file: spaces, or tabs (in a
+  transcript `\t`, up to eight at a line's end).
 - **In `file-history/` and `jobs/`** a file may be written back over working code. There a
   quoted value is read only on a whole assignment line (`export NAME="…"  # comment`), and a
   value that opens with a bracket is taken for code: a regex class, a template, a call.
@@ -250,8 +271,27 @@ Knowingly accepted:
 
 - a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
   replaced. Exempting values that start with `/` would exempt base64 secrets too;
-- one word alone on the line under a private key's header is taken for the key's body. A
-  header followed by a line of several words is left alone;
+- one word alone on the line under a private key's header is taken for the key's body, and
+  in a plain text file so is one under the full lines of a key cut off before its END line: a
+  word, a path, a number, a setting with no value (`MODE=`), or a heredoc's `EOF` when the key's
+  last line is a full one. A line of 40 or more base64 characters there is read as one more full
+  line, and so is each such line after it, so the token under the last of them goes too. A header
+  followed by a line of several words is left
+  alone, and so is a second word. A numbered listing's empty line keeps its number when the
+  number has its tab or arrow, and so do a line number's digits at a file's end, where a write
+  may have stopped before the tab. So does a key's own last line when it is digits alone at a
+  file's end (or before a last `\r` there): a key cut off for good keeps it, at most 39 digits,
+  and a later read takes it once the END line follows;
+- in a transcript, every line of one word under a key's lines is taken with them, as it was
+  before 0.1.4, and now also one that ends in blanks. A line number alone, as on a numbered
+  listing's empty line, is not read as a word there;
+- a token of 40 or more base64 characters alone on the line under a header (a hex digest, a
+  long identifier) is taken for a cut-off key's first line, with every such line in a row after
+  it and one token under them: a list of 40-character git hashes under a header goes. In a
+  documentation example whose body has a line of `...` the lines above it are taken;
+- the password in an address of any scheme is replaced, a documentation example's too
+  (`postgres://admin:…@host/db`). A database's address is the one credential an environment
+  holds that no name rule reaches;
 - a pattern under the bare name `PAT` (`PAT='^v[0-9]+'`) is replaced, in a transcript and in a
   checkpoint alike. To a shell script the name is as often a pattern as a personal access
   token, and only the value could say which. A token read with a `$`, a `*` or a `|` beside it
@@ -272,7 +312,46 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   `...`. A generated password can open with any of them. Inside single quotes `$`, `*`, `%` and
   `<` are taken literally and the value is replaced.
 - **A quoted value inside JSON inside JSON** (`NAME=\\\"…\\\"`).
+- **A private key inside a JSON file, as a transcript shows it**: a service account's key file
+  that a tool read, `"private_key": "-----BEGIN…\n…"`. In the file the key's line breaks are
+  `\n`, and in the transcript's record that backslash is escaped again (`\\n`), which the
+  transcript form does not read as a line break, so the key stays whole there. Where the scrub
+  reads such a file as plain text (a checkpoint of it in `file-history/`), its key is taken.
 - **An AWS secret key that does not follow its name.**
+- **A private key cut off before its END line in a plain text file**, when its first line is
+  under 40 characters or holds anything but base64: a key cut off within its first line. A
+  header quoted in prose looks the same.
+- **The lines of a private key after one that does not look like a key's line**: a blank
+  line, a line of words or of `...`, and in a key cut off before its END line, a line shorter
+  than 40 characters before its last. The lines before it are replaced, and those after it,
+  the END line among them, stay. A key's line cut off within itself (its start, then `...` or
+  ` [truncated]`) is such a line, and stays too.
+- **The last line of a private key cut off before its END line in a string literal**, when the
+  closing quote or backtick follows it on that line. The lines before it are replaced.
+- **A private key whose every line opens with a prefix**, `> ` in a Markdown quote or `# ` in a
+  comment: no form reads it.
+- **The lines of a private key past its 256th**, and its END line with them. In a transcript
+  the next read of the file takes up to 256 more; the scrub reads a file again when it changes
+  or when a new version runs. In a plain text file the next read takes the rest when it is 256
+  lines or fewer and its END line follows, so a key of more than 512 lines, or one with no END
+  line, keeps the lines past its 256th. A key of more than 256 lines whose first line is under
+  40 characters (as when every line is) stays whole: the whole form stops before its END line,
+  and the cut-off form needs a first line of 40 or more.
+- **The lines of a private key written to a plain text file after a run took its first
+  lines**, until its END line is written: a key cut off for good keeps them. The next run after
+  the file changes takes them once the END line follows them, when there are 256 or fewer, and
+  the END line stays.
+- **The lines of a private key past its first MiB in a plain text file.** A file is read in
+  blocks of about 1 MiB. A key that would cross a block's end is moved to the start of the
+  next block, but one longer than a block is still cut at that block's end. A key is a few KB.
+- **A private key in a transcript whose line ends in more than eight escaped tabs** (`\t`).
+  Each escaped tab costs the regex engine memory, so the run of them at a line's end is
+  bounded, and a longer run ends the key at that line: at the header's line or the key's first,
+  the whole key stays.
+- **An armored PGP private key block**, as `gpg --armor --export-secret-keys` writes it. Its
+  header is not a PEM key's, so no form reads it.
+- **A private key whose lines end in a bare `\r`** (classic Mac line ends), in either kind of
+  file: no form reads a `\r` alone as a line break, so the key stays whole. The filter takes it.
 - **A private key in the old encrypted PEM format** (`Proc-Type` and `DEK-Info` headers). Its
   body stays, encrypted under its passphrase, and a weak passphrase can be searched for. The
   filter drops such a body; the scrub does not.
@@ -280,7 +359,7 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   not all parse, so it is refused on every run until the line is completed or removed.
 - **A file under a symlink**, and a file in a config dir the list does not name.
 
-Three consequences of a rewrite, to know before arming it:
+Four consequences of a rewrite, to know before arming it:
 
 - **A rewritten file gets a new modification time.** Anything that sorts or expires transcripts
   by it sees a scrubbed transcript as new.
@@ -289,6 +368,10 @@ Three consequences of a rewrite, to know before arming it:
   around `=`.
 - **Whether a session whose transcript was scrubbed still resumes cleanly has not been
   verified** for every kind of record a transcript holds.
+- **A file still open for writing when it is rewritten**, in a root read without a wait, keeps
+  what is written to it after the run. A writer that appends goes on at the new end. One that
+  does not (a shell's `>`, a file opened for writing) writes at its old place, past the new end,
+  and leaves a run of NUL bytes before what it writes; a key cut off there keeps its later lines.
 
 ### How it rewrites a file
 
@@ -424,17 +507,27 @@ to seconds:
 Others hold each tool to 64 MiB of memory over a run of 2 MiB inside each kind of quotes it
 reads, in the filter after a marker too (letters, quotes, or both), and in the scrub over 2 MiB
 of blanks before a key's line in a transcript. There the filter measured 20 to 22 MiB, and the
-scrub's scan 27 to 30 (Python 3.10 and 3.14). Each closed quoted run has a space halfway through
-it, at which the bare rule would stop, so that the rows also fail when the quoted rule did not
-read the run, and the filter's output is compared whole with what each line should become.
+scrub 27 to 31 (Python 3.10 and 3.14). Each closed quoted run has a space halfway through it, at
+which the bare rule would stop, so that the rows also fail when the quoted rule did not read the
+run, and the filter's output is compared whole with what each line should become. Since 0.1.4
+the scrub's row also holds 2 MiB of escaped tabs after a key's header and after a key's line,
+which bring it to 40 to 44 MiB, and more rows hold the scrub to 64 MiB: in a transcript over 2
+MiB of one-letter key lines after a header (and of ones ending in a space); in a text file over
+a key of 900 KiB cut off before its END line, and over 900 KiB of one-letter lines between a
+header and an END line. Another holds a text file whose last line, 32 MiB with no newline after
+it, to under two and a half times that line's size.
 
 What still costs memory for its length, measured on synthetic lines: a quoted run costs memory
 for its escapes only. A run of nothing but escapes costs 38 to about 120 bytes for each of its
 bytes, by the quoting and the kind of file (Python 3.10 and 3.14), no more than in v0.1.2: the
-same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript costs about
-76 (3.14). In the scrub a private key costs about 700 bytes for each of its lines in a transcript
-and 540 in a text file (3.14): for a key of 64-character lines, 11 and 8 bytes for each byte of
-the key, about 110 MB and 80 MB for a key of 10 MB.
+same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript costs
+about 76 (3.14). In the scrub a private key costs about 700 bytes for each of its lines in a
+transcript and 540 in a text file (3.14). Since 0.1.4 only its first 256 lines are read, so a
+longer key costs no more. A block with something to replace costs the scrub about five times its
+size while it is read, in a dry run as well. Since 0.1.4 a file's last line with no newline is
+read with the block before it, so a long such line after a line with a credential costs about
+five times its length, where 0.1.3 read it as a block of its own and took two; a credential
+inside such a line costs five in both.
 
 Two more rows hold the scrub's search to under half the time of trying every rule at every
 byte, on ordinary text and on base64, where it takes about a fifth. On text that is little but
@@ -453,7 +546,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (177 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (300 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (351 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

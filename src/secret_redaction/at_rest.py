@@ -28,10 +28,11 @@ Knowingly accepted: a path under a credential's name
 values that start with `/` would exempt base64 secrets too, which trades a
 harmless false positive for a real miss.
 
-Every file is read in blocks that end at a newline, never whole. No rule can
-match a newline but the text form of private-key, and a text file's blocks are
-never cut inside a key, so a block is scrubbed exactly as the whole file would
-be and memory does not grow with the file.
+Every file is read in blocks that end at a newline, never whole; a last line
+with no newline after it is read with the block before it. No rule can match
+a newline but the text forms of private-key, and a text file's blocks are
+never cut inside a key shorter than a block, so a block is scrubbed exactly as
+the whole file would be and memory does not grow with the file.
 
 HOW A BLOCK IS SEARCHED. What a rule replaces is defined by its pattern,
 substituted over the whole block. A rule that starts with a fixed string is
@@ -322,6 +323,13 @@ def line_blocks(source: BinaryIO) -> Iterator[bytes]:
     Only the last block may end without one. A line longer than a block is
     yielded whole, gathered piece by piece so that it costs linear time.
 
+    A file's last line with no newline after it is yielded with the block
+    before it, never alone: a private key's text forms span real lines, and a
+    key whose last line was a block of its own would keep that line, or the
+    whole key if its header opened the file. So each block is held until the
+    next read says whether such a tail follows it, which keeps one block more
+    in memory.
+
     Parameters
     ----------
     source : BinaryIO
@@ -332,19 +340,28 @@ def line_blocks(source: BinaryIO) -> Iterator[bytes]:
     bytes
         The next block.
     """
+    held_block: bytes | None = None
     pending: list[bytes] = []
     while True:
         piece = source.read(STREAM_BLOCK_BYTES)
         if not piece:
-            if pending:
-                yield b"".join(pending)
+            # The held block and the unterminated tail are joined once, and their pieces let go
+            # before the last block is yielded: its bytes are held twice only while it is made.
+            last_pieces = pending if held_block is None else [held_block, *pending]
+            held_block, pending = None, []
+            last_block = b"".join(last_pieces)
+            del last_pieces
+            if last_block:
+                yield last_block
             return
         cut = piece.rfind(b"\n")
         if cut == -1:
             pending.append(piece)
             continue
         pending.append(piece[: cut + 1])
-        yield b"".join(pending)
+        if held_block is not None:
+            yield held_block
+        held_block = b"".join(pending)
         rest = piece[cut + 1 :]
         pending = [rest] if rest else []
 
@@ -363,7 +380,7 @@ def _unfinished_key_start(block: bytes) -> int:
 def text_blocks(source: BinaryIO) -> Iterator[bytes]:
     """Yield a file's blocks as line_blocks does, except that no block ends inside a private key.
 
-    The text form of private-key spans real lines, so a key cut between two
+    The text forms of private-key span real lines, so a key cut between two
     blocks would match in neither. When a block's last BEGIN line has no END
     after it, the block is cut before that line and the rest is carried into
     the next one. A block that begins with the BEGIN line is never held back
