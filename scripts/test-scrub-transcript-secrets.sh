@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=372
+EXPECTED_ROWS=397
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -399,6 +399,57 @@ for spelling in "${PGP_KEY_SPELLINGS[@]}"; do
     check "a PGP private key in a transcript, ${spelling%%|*}, loses its body, and the next full read changes nothing" \
           "$first_read:$(json_ok "$ROOT/proj/s.jsonl"):$(same_or_differs "$ROOT/proj/s.jsonl" "$T/pgp-key.expected"):$(read_and_replaced)" \
           "same:ok:same:scanned=1 replacements=0"
+done
+# What may stand above a PGP key's body, at each bound and past it, each spelled with `\n` for a line
+# break: a transcript holds the spelling as it is, and a text file (below) as printf's %b writes it.
+repeated() {
+    local repetition
+    for ((repetition = 0; repetition < $2; repetition++)); do printf '%s' "$1"; done
+}
+PGP_ARMOR_HEADERS_MAX=16
+JSON_PGP_ARMOR_HEADER_ESCAPES_MAX=64
+PGP_COMMENT_LINES_AT_THE_BOUND="$(repeated "Comment: x\\n" "$PGP_ARMOR_HEADERS_MAX")"
+PGP_ESCAPES_AT_THE_BOUND="$(repeated "\\u00e9" "$JSON_PGP_ARMOR_HEADER_ESCAPES_MAX")"
+PGP_BODY_AND_END="$PEMB64\\n$PGPSUM\\n$PGPFTR"
+PGP_ARMOR_READ=(
+    "under a MessageID line|$PGPHDR\\nMessageID: x\\n\\n$PGP_BODY_AND_END"
+    "under a Hash line|$PGPHDR\\nHash: SHA256\\n\\n$PGP_BODY_AND_END"
+    "under a Charset line|$PGPHDR\\nCharset: UTF-8\\n\\n$PGP_BODY_AND_END"
+    "under $PGP_ARMOR_HEADERS_MAX header lines|$PGPHDR\\n$PGP_COMMENT_LINES_AT_THE_BOUND\\n$PGP_BODY_AND_END"
+)
+PGP_ARMOR_NOT_READ=(
+    "under $((PGP_ARMOR_HEADERS_MAX + 1)) header lines|$PGPHDR\\n${PGP_COMMENT_LINES_AT_THE_BOUND}Comment: x\\n\\n$PGP_BODY_AND_END"
+    "under a header line of another name|$PGPHDR\\nKey-ID: 0123\\n\\n$PGP_BODY_AND_END"
+    "under a header line in lower case|$PGPHDR\\nversion: GnuPG v2\\n\\n$PGP_BODY_AND_END"
+    "under a header line with no blank line after it|$PGPHDR\\nVersion: GnuPG v2\\n$PGP_BODY_AND_END"
+    "under a second blank line|$PGPHDR\\n\\n\\n$PGP_BODY_AND_END"
+    "under the header PGP 2 wrote|-----BEGIN PGP SECRET KEY BLOCK-----\\n\\n$PEMB64\\n$PGPSUM\\n-----END PGP SECRET KEY BLOCK-----"
+)
+# The body lines a file still holds, the markers in it: "0:1" for one key taken, "1:0" for one left.
+body_lines_and_markers() {
+    printf '%s:%s' "$(grep -o -F -- "$PEMB64" "$1" | wc -l)" "$(grep -o -F '<REDACTED:private-key>' "$1" | wc -l)"
+}
+PGP_TRANSCRIPT_ARMOR_READ=(
+    "${PGP_ARMOR_READ[@]}"
+    "under a header line of $JSON_PGP_ARMOR_HEADER_ESCAPES_MAX escapes|$PGPHDR\\nComment: $PGP_ESCAPES_AT_THE_BOUND\\n\\n$PGP_BODY_AND_END"
+)
+PGP_TRANSCRIPT_ARMOR_NOT_READ=(
+    "${PGP_ARMOR_NOT_READ[@]}"
+    "under a header line of $((JSON_PGP_ARMOR_HEADER_ESCAPES_MAX + 1)) escapes|$PGPHDR\\nComment: $PGP_ESCAPES_AT_THE_BOUND\\u00e9\\n\\n$PGP_BODY_AND_END"
+)
+for spelling in "${PGP_TRANSCRIPT_ARMOR_READ[@]}"; do
+    fresh
+    line "${spelling#*|}" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "a PGP private key in a transcript, ${spelling%%|*}, loses its body" \
+          "$(body_lines_and_markers "$ROOT/proj/s.jsonl"):$(json_ok "$ROOT/proj/s.jsonl")" "0:1:ok"
+done
+for spelling in "${PGP_TRANSCRIPT_ARMOR_NOT_READ[@]}"; do
+    fresh
+    line "${spelling#*|}" > "$ROOT/proj/s.jsonl"
+    run --apply >/dev/null
+    check "a PGP private key in a transcript, ${spelling%%|*}, stays whole, as documented" \
+          "$(body_lines_and_markers "$ROOT/proj/s.jsonl"):$(read_and_replaced)" "1:0:scanned=1 replacements=0"
 done
 # What is armored the same way and is no secret stays, and so does a header quoted in prose.
 PGP_NOT_A_SECRET=(
@@ -2172,6 +2223,36 @@ check "a PGP private key's header in a text file with words under its blank line
 forget_record
 run_text --apply >/dev/null
 check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=9 replacements=0"
+
+# The spellings above a PGP key's body that the transcript rows read, in a text file: one file each.
+fresh_text
+for spelling in "${PGP_ARMOR_READ[@]}" "${PGP_ARMOR_NOT_READ[@]}"; do
+    printf '%b\n' "${spelling#*|}" > "$TX/${spelling%%|*}.asc"
+done
+# A PGP key holds its subkeys, so it is often longer than a PEM key: RSA-4096 with five of them is
+# 324 lines. The lines past KEY_LINES_MAX, its last subkeys, stay until the file is read again.
+PGP_LONG_KEY_LINES=324
+printf '%b' "$PGPHDR\\n\\n$(repeated "$PEMB64\\n" "$PGP_LONG_KEY_LINES")$PGPSUM\\n$PGPFTR\\n" > "$TX/long-key.asc"
+# A hex digest under the blank line is as long as a key's line, and is taken for one.
+HEX_DIGEST="$(repeated 0123456789abcdef 4)"
+printf '%s\n\n%s\nmore prose\n' "$PGPHDR" "$HEX_DIGEST" > "$TX/digest.txt"
+printf '%s\n\n<REDACTED:private-key>\nmore prose\n' "$PGPHDR" > "$T/digest.expected"
+run_text --apply >/dev/null
+for spelling in "${PGP_ARMOR_READ[@]}"; do
+    check "a PGP private key in a text file, ${spelling%%|*}, loses its body" \
+          "$(body_lines_and_markers "$TX/${spelling%%|*}.asc")" "0:1"
+done
+for spelling in "${PGP_ARMOR_NOT_READ[@]}"; do
+    check "a PGP private key in a text file, ${spelling%%|*}, stays whole, as documented" \
+          "$(body_lines_and_markers "$TX/${spelling%%|*}.asc")" "1:0"
+done
+check "a PGP private key of $PGP_LONG_KEY_LINES lines in a text file loses its first $KEY_LINES_MAX, as documented" \
+      "$(body_lines_and_markers "$TX/long-key.asc")" "$((PGP_LONG_KEY_LINES - KEY_LINES_MAX)):1"
+check "a hex digest under the blank line after a PGP key's header in a text file is taken, as documented" \
+      "$(same_or_differs "$TX/digest.txt" "$T/digest.expected")" "same"
+run_text --apply >/dev/null
+check "...and the next run reads none of them again, the long key's rest still there" \
+      "$(read_and_replaced):$(body_lines_and_markers "$TX/long-key.asc")" "scanned=0 replacements=0:$((PGP_LONG_KEY_LINES - KEY_LINES_MAX)):1"
 
 # A key written to a text file across a run: the run takes the lines written so far and leaves
 # its marker under the header. The whole form reads that marker as part of a key, alone on its line

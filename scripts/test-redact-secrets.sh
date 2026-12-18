@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=188
+EXPECTED_ROWS=195
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -502,6 +502,22 @@ check "only one blank line belongs to a PGP key: after a second, what follows is
 check "a blank line or a Comment line after a PGP key's first body line ends the key" \
       "$(printf '%s\n\n%s\n\nkeptword\n%s\n\n%s\nComment: kept\n' "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$PGP_KEY_HEADER" "$KEY_BODY_LINE" | "$REDACT")" \
       "$(printf '%s<REDACTED:private-key>\n\nkeptword\n%s<REDACTED:private-key>\nComment: kept' "$PGP_KEY_HEADER" "$PGP_KEY_HEADER")"
+for header_name in MessageID Hash Charset; do
+    check "a PGP private key under a $header_name line loses its body" \
+          "$(printf 'before\n%s\n%s: x\n\n%s\n%s\n%s\nafter\n' "$PGP_KEY_HEADER" "$header_name" "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE" "$PGP_KEY_FOOTER" | "$REDACT")" \
+          "$SCRUBBED_PGP_KEY"
+done
+# Known costs and misses, which the guide lists.
+check "Comment lines under a PGP key's header are dropped with no key after them, the prose under them kept" \
+      "$(printf '%s\nComment: one\nComment: two\nprose after them\n' "$PGP_KEY_HEADER" | "$REDACT")" \
+      "$(printf '%s<REDACTED:private-key>\nprose after them' "$PGP_KEY_HEADER")"
+for header_line in "Key-ID: 0123" "version: GnuPG v2"; do
+    check "a PGP private key under the header line '$header_line' keeps its body, as documented" \
+          "$(printf '%s\n%s\n\n%s\n%s\n' "$PGP_KEY_HEADER" "$header_line" "$KEY_BODY_LINE" "$PGP_KEY_FOOTER" | "$REDACT" | grep -c "$KEY_BODY_LINE")" "1"
+done
+PGP_2_KEY_HEADER="-----BEGIN PGP SECRET KEY BLOCK-----"
+check "a private key under PGP 2's header keeps its body, as documented" \
+      "$(printf '%s\n\n%s\n' "$PGP_2_KEY_HEADER" "$KEY_BODY_LINE" | "$REDACT" | grep -c "$KEY_BODY_LINE")" "1"
 # What is armored the same way and is no secret stays byte for byte.
 PGP_PUBLIC_KEY="$(printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG v2\n\n%s\n%s\n-----END PGP PUBLIC KEY BLOCK-----' "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE")"
 PGP_SIGNATURE="$(printf -- '-----BEGIN PGP SIGNATURE-----\n\n%s\n%s\n-----END PGP SIGNATURE-----' "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE")"
