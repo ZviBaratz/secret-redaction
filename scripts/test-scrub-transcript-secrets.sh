@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=351
+EXPECTED_ROWS=372
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -143,6 +143,11 @@ KEYTYPE="RSA"
 PEMHDR="-----BEGIN $KEYTYPE PRIVATE KEY-----"
 PEMFTR="-----END $KEYTYPE PRIVATE KEY-----"
 PEMB64="$(printf 'M%.0s' {1..64})"
+PRIVATE_WORD="PRIV""ATE"
+# An armored PGP private key: its header and footer, and the checksum line under its body.
+PGPHDR="-----BEGIN PGP $PRIVATE_WORD KEY BLOCK-----"
+PGPFTR="-----END PGP $PRIVATE_WORD KEY BLOCK-----"
+PGPSUM="=AbCd"
 URLPW="$(printf 'p%.0s' {1..20})"
 
 # --- helpers ---------------------------------------------------------------
@@ -370,6 +375,45 @@ line "$PEMHDR\\n$PEMB64$TABS_PAST_THE_BOUND\\n$PEMB64$TABS_PAST_THE_BOUND\\n$PEM
 run --apply >/dev/null
 check "...and one whose lines end in $((JSON_LINE_END_TABS_MAX + 1)) stays whole, as documented" \
       "$(grep -o -F -- "$PEMB64" "$ROOT/proj/s.jsonl" | wc -l):$(grep -c 'REDACTED:private-key' "$ROOT/proj/s.jsonl")" "2:0"
+# An armored PGP private key, as `gpg --armor --export-secret-keys` writes it: a blank line stands
+# between its header and its body, some writers put Version and Comment lines above that blank line,
+# and a checksum line follows the body. What stands above the body is kept, and the marker follows it.
+PGP_KEY_SPELLINGS=(
+    "as gpg writes it|$PGPHDR\\n\\n$PEMB64\\n$PEMB64\\nMMMM=\\n$PGPSUM\\n$PGPFTR|$PGPHDR\\n<REDACTED:private-key>$PGPFTR"
+    "with no blank line|$PGPHDR\\n$PEMB64\\n$PGPSUM\\n$PGPFTR|$PGPHDR<REDACTED:private-key>$PGPFTR"
+    "with Version and Comment lines|$PGPHDR\\nVersion: GnuPG v2\\nComment: \\\"C:\\\\new\\\" \\u00e9 \\n\\n$PEMB64\\n$PGPSUM\\n$PGPFTR|$PGPHDR\\nVersion: GnuPG v2\\nComment: \\\"C:\\\\new\\\" \\u00e9 \\n<REDACTED:private-key>$PGPFTR"
+    "with numbered lines|     1\\t$PGPHDR\\n     2\\tVersion: GnuPG v2\\n     3\\t\\n     4\\t$PEMB64\\n     5\\t$PGPSUM\\n     6\\t$PGPFTR|     1\\t$PGPHDR\\n     2\\tVersion: GnuPG v2\\n     3\\t<REDACTED:private-key>$PGPFTR"
+    "indented, its blank line of spaces|  $PGPHDR\\n  Version: GnuPG v2\\n  \\n  $PEMB64\\n  $PGPFTR|  $PGPHDR\\n  Version: GnuPG v2\\n<REDACTED:private-key>$PGPFTR"
+    "with CRLF line ends|$PGPHDR\\r\\nVersion: GnuPG v2\\r\\n\\r\\n$PEMB64\\r\\n$PGPFTR|$PGPHDR\\r\\nVersion: GnuPG v2\\r\\n<REDACTED:private-key>$PGPFTR"
+    "cut off before its END line|$PGPHDR\\n\\n$PEMB64\\n$PEMB64|$PGPHDR\\n<REDACTED:private-key>"
+)
+for spelling in "${PGP_KEY_SPELLINGS[@]}"; do
+    without_name="${spelling#*|}"
+    fresh
+    line "key:\\n${without_name%|*}" > "$ROOT/proj/s.jsonl"
+    line "key:\\n${without_name##*|}" > "$T/pgp-key.expected"
+    run --apply >/dev/null
+    first_read="$(same_or_differs "$ROOT/proj/s.jsonl" "$T/pgp-key.expected")"
+    forget_record
+    run --apply >/dev/null
+    check "a PGP private key in a transcript, ${spelling%%|*}, loses its body, and the next full read changes nothing" \
+          "$first_read:$(json_ok "$ROOT/proj/s.jsonl"):$(same_or_differs "$ROOT/proj/s.jsonl" "$T/pgp-key.expected"):$(read_and_replaced)" \
+          "same:ok:same:scanned=1 replacements=0"
+done
+# What is armored the same way and is no secret stays, and so does a header quoted in prose.
+PGP_NOT_A_SECRET=(
+    "a PGP public key block|-----BEGIN PGP PUBLIC KEY BLOCK-----\\nVersion: GnuPG v2\\n\\n$PEMB64\\n$PGPSUM\\n-----END PGP PUBLIC KEY BLOCK-----"
+    "a PGP signature|-----BEGIN PGP SIGNATURE-----\\n\\n$PEMB64\\n$PGPSUM\\n-----END PGP SIGNATURE-----"
+    "a PGP private key's header with words under its blank line|$PGPHDR\\n\\nand then prose follows it"
+)
+for spelling in "${PGP_NOT_A_SECRET[@]}"; do
+    fresh
+    line "${spelling#*|}" > "$ROOT/proj/s.jsonl"
+    cp "$ROOT/proj/s.jsonl" "$T/pgp-not-a-secret.expected"
+    run --apply >/dev/null
+    check "${spelling%%|*} in a transcript is left as it is" \
+          "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/pgp-not-a-secret.expected"):$(read_and_replaced)" "same:scanned=1 replacements=0"
+done
 # A key an earlier version partly replaced: v0.1.3 stopped at the first line that ended in a
 # blank, and left the lines from there on behind its marker. The marker right after the header is
 # read as part of the key, so the next full read takes the rest; and once taken, nothing more.
@@ -1925,6 +1969,24 @@ timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
 check "an indented key cut off before its END line, and a megabyte of blanks under a header, are read in seconds" "$?" "0"
 
+# The same for a PGP key, whose blank line and Version or Comment lines are read too, in a text file
+# and in a transcript. Neither header has a key under it, so nothing is replaced.
+fresh_text
+"$PY" -c 'import sys
+BLANKS = " " * 1_000_000
+sys.stdout.write(sys.argv[1] + "\n" + BLANKS + "!\n")
+sys.stdout.write(sys.argv[1] + "\n" + ("Comment: " + BLANKS + "\n") * 4 + BLANKS + "!\n")' "$PGPHDR" > "$TX/blanks-under-a-pgp-header.txt"
+"$PY" -c 'import sys
+NEWLINE = chr(92) + "n"
+BLANKS = " " * 1_000_000
+def record(content): return "{\"content\":\"%s\"}\n" % content
+sys.stdout.write(record(sys.argv[1] + NEWLINE + BLANKS + "!"))
+sys.stdout.write(record(sys.argv[1] + NEWLINE + ("Comment: " + BLANKS + NEWLINE) * 4 + BLANKS + "!"))' "$PGPHDR" > "$TX/blanks-under-a-pgp-header.jsonl"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "...and a megabyte of blanks under a PGP key's header and in its Comment lines, in both kinds of file" \
+      "$?:$(read_and_replaced)" "0:scanned=2 replacements=0"
+
 # Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
 # the key's first line 76 bytes before the first cut, so its body falls in the
 # next block, where a rule that needs the whole key would match in neither.
@@ -2065,6 +2127,51 @@ check "...the key past the bound keeping no line of it" \
 forget_record
 run_text --apply >/dev/null
 check "...and a third full read changes nothing" "$(read_and_replaced)" "scanned=22 replacements=0"
+
+# An armored PGP private key in a text file: whole and cut off, with what stands above its body kept.
+fresh_text
+printf 'key follows:\n%s\n\n%s\n%s\nMMMM=\n%s\n%s\ndone\n' "$PGPHDR" "$PEMB64" "$PEMB64" "$PGPSUM" "$PGPFTR" > "$TX/pgp-whole.asc"
+printf 'key follows:\n%s\n\n<REDACTED:private-key>\n%s\ndone\n' "$PGPHDR" "$PGPFTR" > "$T/pgp-whole.expected"
+printf '%s\r\nVersion: GnuPG v2\r\nComment: made "here" \r\n\r\n%s\r\n%s\r\n%s\r\n' "$PGPHDR" "$PEMB64" "$PGPSUM" "$PGPFTR" > "$TX/pgp-armor-headers-crlf.asc"
+printf '%s\r\nVersion: GnuPG v2\r\nComment: made "here" \r\n\r\n<REDACTED:private-key>\r\n%s\r\n' "$PGPHDR" "$PGPFTR" > "$T/pgp-armor-headers-crlf.expected"
+printf '     1\t%s\n     2\tVersion: GnuPG v2\n     3\t\n     4\t%s\n     5\t%s\n     6\t%s\n' "$PGPHDR" "$PEMB64" "$PGPSUM" "$PGPFTR" > "$TX/pgp-numbered.asc"
+printf '     1\t%s\n     2\tVersion: GnuPG v2\n     3\t\n     4\t<REDACTED:private-key>\n     6\t%s\n' "$PGPHDR" "$PGPFTR" > "$T/pgp-numbered.expected"
+printf 'key: |\n  %s\n  \n  %s\n  %s\n  %s\nother: x\n' "$PGPHDR" "$PEMB64" "$PGPSUM" "$PGPFTR" > "$TX/pgp-indented.asc"
+printf 'key: |\n  %s\n  \n  <REDACTED:private-key>\n  %s\nother: x\n' "$PGPHDR" "$PGPFTR" > "$T/pgp-indented.expected"
+printf '%s\n\n%s\n%s\nand then it stopped\n' "$PGPHDR" "$PEMB64" "$PEMB64" > "$TX/pgp-cut-off.asc"
+printf '%s\n\n<REDACTED:private-key>\nand then it stopped\n' "$PGPHDR" > "$T/pgp-cut-off.expected"
+printf '%s\n\n%s\n%s\n' "$PGPHDR" "$PEMB64" "$PEMB64" > "$TX/pgp-across-a-run.asc"
+printf '%s\n\n<REDACTED:private-key>\n%s\n' "$PGPHDR" "$PGPFTR" > "$T/pgp-across-a-run.expected"
+printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n%s\n%s\n-----END PGP PUBLIC KEY BLOCK-----\n' "$PEMB64" "$PGPSUM" > "$TX/pgp-public.asc"
+cp "$TX/pgp-public.asc" "$T/pgp-public.expected"
+printf -- '-----BEGIN PGP SIGNATURE-----\n\n%s\n%s\n-----END PGP SIGNATURE-----\n' "$PEMB64" "$PGPSUM" > "$TX/pgp-signature.asc"
+cp "$TX/pgp-signature.asc" "$T/pgp-signature.expected"
+printf '%s\n\nand then words follow it, a whole line of them\n' "$PGPHDR" > "$TX/pgp-header-then-words.asc"
+cp "$TX/pgp-header-then-words.asc" "$T/pgp-header-then-words.expected"
+run_text --apply >/dev/null
+printf '%s\n%s\n%s\n' "$PEMB64" "$PGPSUM" "$PGPFTR" >> "$TX/pgp-across-a-run.asc"
+run_text --apply >/dev/null
+check "a PGP private key in a text file loses its body and its checksum, and keeps its blank line" \
+      "$(same_or_differs "$TX/pgp-whole.asc" "$T/pgp-whole.expected")" "same"
+check "...and with Version and Comment lines, which stay, on lines ending in \\r\\n" \
+      "$(same_or_differs "$TX/pgp-armor-headers-crlf.asc" "$T/pgp-armor-headers-crlf.expected")" "same"
+check "...and with a line number on every line, the blank line's among them" \
+      "$(same_or_differs "$TX/pgp-numbered.asc" "$T/pgp-numbered.expected")" "same"
+check "...and indented, its blank line of spaces" \
+      "$(same_or_differs "$TX/pgp-indented.asc" "$T/pgp-indented.expected")" "same"
+check "...and cut off before its END line, with prose after it, which stays" \
+      "$(same_or_differs "$TX/pgp-cut-off.asc" "$T/pgp-cut-off.expected")" "same"
+check "...and written across a run: the next one takes the lines written since, once its END line is there" \
+      "$(same_or_differs "$TX/pgp-across-a-run.asc" "$T/pgp-across-a-run.expected")" "same"
+check "a PGP public key block in a text file is left as it is" \
+      "$(same_or_differs "$TX/pgp-public.asc" "$T/pgp-public.expected")" "same"
+check "a PGP signature in a text file is left as it is" \
+      "$(same_or_differs "$TX/pgp-signature.asc" "$T/pgp-signature.expected")" "same"
+check "a PGP private key's header in a text file with words under its blank line is left as it is" \
+      "$(same_or_differs "$TX/pgp-header-then-words.asc" "$T/pgp-header-then-words.expected")" "same"
+forget_record
+run_text --apply >/dev/null
+check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=9 replacements=0"
 
 # A key written to a text file across a run: the run takes the lines written so far and leaves
 # its marker under the header. The whole form reads that marker as part of a key, alone on its line

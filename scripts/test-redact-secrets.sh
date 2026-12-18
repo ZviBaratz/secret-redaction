@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=177
+EXPECTED_ROWS=188
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -470,6 +470,44 @@ check "a blank line under a bare header ends the key: the word after it is kept"
       "$(printf '%s\n\nkeptword\n' "$RSA_KEY_HEADER" | "$REDACT")" \
       "$(printf '%s<REDACTED:private-key>\n\nkeptword' "$RSA_KEY_HEADER")"
 
+# An armored PGP private key, as `gpg --armor --export-secret-keys` writes it.
+# Its header ends in one word more than a PEM key's, a blank line stands between
+# the header and the body, some writers put Version and Comment lines above that
+# blank line, and a checksum line follows the body. The type is a variable for the reason
+# the PEM headers above are split.
+PGP_SECRET="PGP PRIV""ATE"
+PGP_KEY_HEADER="-----BEGIN $PGP_SECRET KEY BLOCK-----"
+PGP_KEY_FOOTER="-----END $PGP_SECRET KEY BLOCK-----"
+PGP_CHECKSUM_LINE="=AbCd"
+SCRUBBED_PGP_KEY="$(printf 'before\n%s<REDACTED:private-key>\n%s\nafter' "$PGP_KEY_HEADER" "$PGP_KEY_FOOTER")"
+check "a PGP private key's header with its body on the same line is cut after the header" \
+      "$(red "${PGP_KEY_HEADER}${KEY_BODY_LINE}")" "${PGP_KEY_HEADER}<REDACTED:private-key>"
+check "a PGP private key across lines loses its body, its blank line and its checksum" \
+      "$(printf 'before\n%s\n\n%s\n%s\n%s\n%s\nafter\n' "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$PGP_CHECKSUM_LINE" "$PGP_KEY_FOOTER" | "$REDACT")" \
+      "$SCRUBBED_PGP_KEY"
+check "…and with Version and Comment lines above its blank line" \
+      "$(printf 'before\n%s\nVersion: GnuPG v2\nComment: made "here", for a test\n\n%s\n%s\n%s\nafter\n' "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE" "$PGP_KEY_FOOTER" | "$REDACT")" \
+      "$SCRUBBED_PGP_KEY"
+check "…and with a line number in front of every line, the blank line's among them" \
+      "$(printf '     1\t%s\n     2\tVersion: GnuPG v2\n     3\t\n     4\t%s\n     5\t%s\n     6\t%s\n' \
+          "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE" "$PGP_KEY_FOOTER" | "$REDACT")" \
+      "$(printf '     1\t%s<REDACTED:private-key>\n     6\t%s' "$PGP_KEY_HEADER" "$PGP_KEY_FOOTER")"
+check "…and with CRLF line ends" \
+      "$(printf '%s\r\n\r\n%s\r\n%s\r\ny\r\n' "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$PGP_KEY_FOOTER" | "$REDACT" | grep -c "$KEY_BODY_LINE")" "0"
+check "…and when its body arrives in a later read than its blank line" \
+      "$( { printf '%s\n\n' "$PGP_KEY_HEADER"; sleep 0.3; printf '%s\n%s\n' "$KEY_BODY_LINE" "$PGP_KEY_FOOTER"; } | "$REDACT" | grep -c "$KEY_BODY_LINE")" "0"
+check "only one blank line belongs to a PGP key: after a second, what follows is kept" \
+      "$(printf '%s\n\n\nkeptword\n' "$PGP_KEY_HEADER" | "$REDACT")" \
+      "$(printf '%s<REDACTED:private-key>\n\nkeptword' "$PGP_KEY_HEADER")"
+check "a blank line or a Comment line after a PGP key's first body line ends the key" \
+      "$(printf '%s\n\n%s\n\nkeptword\n%s\n\n%s\nComment: kept\n' "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$PGP_KEY_HEADER" "$KEY_BODY_LINE" | "$REDACT")" \
+      "$(printf '%s<REDACTED:private-key>\n\nkeptword\n%s<REDACTED:private-key>\nComment: kept' "$PGP_KEY_HEADER" "$PGP_KEY_HEADER")"
+# What is armored the same way and is no secret stays byte for byte.
+PGP_PUBLIC_KEY="$(printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG v2\n\n%s\n%s\n-----END PGP PUBLIC KEY BLOCK-----' "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE")"
+PGP_SIGNATURE="$(printf -- '-----BEGIN PGP SIGNATURE-----\n\n%s\n%s\n-----END PGP SIGNATURE-----' "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE")"
+check "a PGP public key block is left as it is" "$(red "$PGP_PUBLIC_KEY")" "$PGP_PUBLIC_KEY"
+check "a PGP signature is left as it is" "$(red "$PGP_SIGNATURE")" "$PGP_SIGNATURE"
+
 echo
 echo "=== a stream: nothing is held back, nothing is added, nothing is joined ==="
 SLOW_WRITER_PAUSE_SECONDS=3
@@ -574,6 +612,16 @@ check "a megabyte of blanks under a key's header, and under its Proc-Type line, 
 # Neither line of blanks is a line of a key: both are kept. The Proc-Type line goes with its key.
 check "…with both lines of blanks kept, and each header cut after its marker" \
       "$(wc -l < "$T/blanks-under-a-header.out" | tr -d ' '):$(grep -c 'REDACTED:private-key' "$T/blanks-under-a-header.out"):$(grep -c '!$' "$T/blanks-under-a-header.out")" "4:2:2"
+
+# The same for a PGP key, whose blank line and Version or Comment lines are read too.
+"$PY" -c 'import sys
+header = sys.argv[1]
+BLANKS = " " * 1_000_000
+sys.stdout.write(header + "\n" + BLANKS + "!\n")
+sys.stdout.write(header + "\nComment: " + BLANKS + "!\n" + BLANKS + "!\n")' "$PGP_KEY_HEADER" > "$T/blanks-under-a-pgp-header.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/blanks-under-a-pgp-header.txt" > "$T/blanks-under-a-pgp-header.out" 2>&1
+check "…and under a PGP key's header, and in its Comment line, with each line of blanks kept" \
+      "$?:$(grep -c 'REDACTED:private-key' "$T/blanks-under-a-pgp-header.out"):$(grep -c '^ *!$' "$T/blanks-under-a-pgp-header.out")" "0:2:2"
 
 # A whole assignment inside double quotes ("NAME=a value") is read from its
 # opening quote to the next bare one. Inside JSON carried in JSON every quote

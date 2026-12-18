@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **An armored PGP private key passed both tools whole.** Its header ends in `PRIVATE KEY BLOCK`,
+  where a PEM key's ends in `PRIVATE KEY`, and the rule asked for the second only. Both are now
+  read, with what stands between a PGP key's header and its body: a blank line, and the
+  `Version:`, `Comment:`, `MessageID:`, `Hash:` and `Charset:` lines some writers put above it.
+  The filter drops those lines with the body; the scrub keeps them and replaces the body, in a
+  transcript and in a plain text file, whole or cut off before its END line. A PGP public key and
+  a signature stay as they are, and under a PEM key's header a blank line still ends the key.
+
 ## 0.1.4 - 2026-12-05
 
 ### Fixed
