@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=410
+EXPECTED_ROWS=411
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -2115,6 +2115,12 @@ printf 'cat > deploy-key <<EOF\n%s\n%s\n%s\n%s\nEOF\nchmod 600 deploy-key\n' \
 whole_key_of_lines "$KEY_LINES_PER_STEP" > "$TX/whole-key-of-one-step.txt"
 whole_key_of_lines $((KEY_LINES_PER_STEP + 1)) > "$TX/whole-key-of-one-step-and-a-line.txt"
 printf '%s\n%s\nand then it stopped\n' "$PEMHDR" "$PADDED_KEY_LINE" > "$TX/cut-off-one-padded-line.txt"
+# A line as long as a full one with words after it is no key's line: the body ends above it. A full
+# line carries its own look ahead for the line's end, so the step that reads the body stops there.
+printf '%s\n%s\n%s\n%s and words after it\nmore words\n' \
+    "$PEMHDR" "$PEMB64" "$PEMB64" "$EDGE_BASE64" > "$TX/cut-off-then-a-full-line-and-words.txt"
+printf '%s\n<REDACTED:private-key>\n%s and words after it\nmore words\n' \
+    "$PEMHDR" "$EDGE_BASE64" > "$T/cut-off-then-a-full-line-and-words.expected"
 # A line of words longer than a full line: only its blanks keep it from being taken.
 printf 'the header is:\n%s\nand then words follow it, a whole line of them\n' "$PEMHDR" > "$TX/header-then-words.txt"
 printf 'the header is:\n%s\n%s\nand more\n' "$PEMHDR" "$SHORT_BASE64" > "$TX/header-then-a-short-word.txt"
@@ -2159,6 +2165,8 @@ check "...and a heredoc's EOF after the key's short last line stays" \
       "$(grep -cF -- "$PEMB64" "$TX/cut-off-in-a-heredoc.sh"):$(grep -c "^$KEY_LAST_LINE\$" "$TX/cut-off-in-a-heredoc.sh"):$(grep -c -e '^<REDACTED:private-key>$' -e '^EOF$' -e '^chmod 600 deploy-key$' "$TX/cut-off-in-a-heredoc.sh")" "0:0:3"
 check "...and of a single full line ending in \`=\` padding" \
       "$(grep -cF -- "$PADDED_KEY_LINE" "$TX/cut-off-one-padded-line.txt"):$(grep -c -e '^<REDACTED:private-key>$' -e '^and then it stopped$' "$TX/cut-off-one-padded-line.txt")" "0:2"
+check "...and under its full lines a line of $CUT_OFF_KEY_FULL_LINE_CHARS characters with words after it stays, and ends the body" \
+      "$(same_or_differs "$TX/cut-off-then-a-full-line-and-words.txt" "$T/cut-off-then-a-full-line-and-words.expected")" "same"
 check "a whole key of lines shorter than a cut-off key's, its END line after them, loses its body" \
       "$(grep -cF -- "$SHORT_KEY_LINE" "$TX/whole-key-short-lines.txt"):$(grep -c -e '^MM==$' "$TX/whole-key-short-lines.txt"):$(grep -c -e '^<REDACTED:private-key>$' -e "^$PEMFTR\$" "$TX/whole-key-short-lines.txt")" "0:0:2"
 check "an empty numbered line under a cut-off key in a text file keeps its number" \
@@ -2179,7 +2187,7 @@ run_text --apply >/dev/null
 # The next full read takes nothing: the first took every key whole, the one longer than a step
 # among them. What follows a cut-off key's last line stays: the cut-off form does not read the marker.
 check "...and a scrubbed cut-off key is a fixed point of the next full read, which takes nothing from any of them" \
-      "$(same_or_differs "$TX/cut-off-then-prose.txt" "$T/cut-off-then-prose.expected"):$(read_and_replaced)" "same:scanned=23 replacements=0"
+      "$(same_or_differs "$TX/cut-off-then-prose.txt" "$T/cut-off-then-prose.expected"):$(read_and_replaced)" "same:scanned=24 replacements=0"
 
 # An armored PGP private key in a text file: whole and cut off, with what stands above its body kept.
 fresh_text
