@@ -20,6 +20,13 @@ All notable changes to this project are documented here. The format follows
   whole of a PGP key's blank line. The marks stay on the lines that stay. Another prefix (`# `,
   `// `) is still not read; the guide lists it. As under a header that is not quoted, each line
   of one word under a quoted header is taken for the key's, up to the first line that is not one.
+- **The scrub left a private key whole in a transcript when a tab stood in front of its line
+  numbers**: `<tab>     1<tab>-----BEGIN …`, or the same behind a quote's mark (`<tab>> `). A
+  transcript spells the tab as `\t`, and only spaces and `>` marks were read in front of a line
+  number there. The tab is now read too, for a PEM key and a PGP one. The filter and the scrub of
+  a plain text file took these keys already. As behind any other line number, each line of one
+  word behind such a number, under a header, is now taken for the key's too, up to the first line
+  that is not one.
 
 ## 0.1.5 - 2026-12-19
 

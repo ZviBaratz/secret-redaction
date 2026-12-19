@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=439
+EXPECTED_ROWS=445
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -316,6 +316,8 @@ KEY_SPELLINGS=(
     "indented|tls:\\n  key: |\\n    $PEMHDR\\n    $PEMB64\\n    $PEMB64\\n    $PEMFTR"
     "with CRLF line ends|$PEMHDR\\r\\n$PEMB64\\r\\n$PEMB64\\r\\n$PEMFTR"
     "quoted|> $PEMHDR\\n> $PEMB64\\n> $PEMB64\\n> $PEMFTR"
+    "with tabs in front of every line number, and after one|\\t     1\\t$PEMHDR\\n\\t\\t     2\\t$PEMB64\\n  \\t 3\\t\\t$PEMB64\\n\\t     4\\t$PEMFTR"
+    "quoted, with tabs around its marks and line numbers|\\t>      1\\t$PEMHDR\\n\\t\\t> 2\\t$PEMB64\\n> \\t 3\\t\\t$PEMB64\\n\\t>      4\\t$PEMFTR"
 )
 for spelling in "${KEY_SPELLINGS[@]}"; do
     fresh
@@ -393,6 +395,8 @@ PGP_KEY_SPELLINGS=(
     "quoted, with numbered lines|     1\\t> $PGPHDR\\n     2\\t> \\n     3\\t> $PEMB64\\n     4\\t> $PGPFTR|     1\\t> $PGPHDR\\n     2\\t><REDACTED:private-key>$PGPFTR"
     "quoted, with line numbers inside the quote|>      1\\t$PGPHDR\\n>      2\\t\\n>      3\\t$PEMB64\\n>      4\\t$PGPFTR|>      1\\t$PGPHDR\\n>      2\\t<REDACTED:private-key>$PGPFTR"
     "quoted, with a tab in front of every mark|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t> \\n\\t> $PEMB64\\n\\t> $PGPFTR|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t><REDACTED:private-key>$PGPFTR"
+    "with a tab in front of every line number|\\t     1\\t$PGPHDR\\n\\t     2\\tVersion: GnuPG v2\\n\\t     3\\t\\n\\t     4\\t$PEMB64\\n\\t     5\\t$PGPFTR|\\t     1\\t$PGPHDR\\n\\t     2\\tVersion: GnuPG v2\\n\\t     3\\t<REDACTED:private-key>$PGPFTR"
+    "quoted, with a tab in front of every mark and a line number after it|\\t>      1\\t$PGPHDR\\n\\t>      2\\t\\n\\t>      3\\t$PEMB64\\n\\t>      4\\t$PGPFTR|\\t>      1\\t$PGPHDR\\n\\t>      2\\t<REDACTED:private-key>$PGPFTR"
 )
 for spelling in "${PGP_KEY_SPELLINGS[@]}"; do
     without_name="${spelling#*|}"
@@ -512,6 +516,12 @@ cp "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected"
 run --apply >/dev/null
 check "a numbered listing in a transcript, an empty line under a header with no key, is left alone" \
       "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected")" "same"
+fresh
+line "\\t     1\\tTEMPLATE:\\n\\t     2\\t$PEMHDR\\n\\t     3\\t\\n\\t     4\\tfoo\\n\\t     5\\tbar = 1" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/tab-led-numbered-listing.expected"
+run --apply >/dev/null
+check "...and so is one with a tab in front of every line number" \
+      "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/tab-led-numbered-listing.expected")" "same"
 
 # What follows a header's line must look like a key's line to be taken for one:
 # base64 to the end of the line. Words after a quoted header stay.
@@ -2079,6 +2089,22 @@ timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
 check "...and a megabyte of quote marks under a PGP key's header, and of header openings, in both kinds of file" \
       "$?:$(read_and_replaced)" "0:scanned=2 replacements=0"
+
+# A line number may have escaped tabs in front of it and one after it. A megabyte of them under a
+# header, with no number, with digits after them, and with a digit between each two, is read one way.
+fresh_text
+"$PY" -c 'import sys
+pem_header, pgp_header = sys.argv[1:]
+ESCAPED_TAB, ESCAPED_NEWLINE = chr(92) + "t", chr(92) + "n"
+RUNS = (ESCAPED_TAB * 500_000, ESCAPED_TAB * 250_000 + "1" * 500_000, (ESCAPED_TAB + "1") * 333_333)
+for header in (pem_header, pgp_header, pgp_header + ESCAPED_NEWLINE + "Comment: x"):
+    for run in RUNS:
+        sys.stdout.write("{\"content\":\"%s\"}\n" % (header + ESCAPED_NEWLINE + run + "!"))' \
+    "$PEMHDR" "$PGPHDR" > "$TX/escaped-tabs-and-digits.jsonl"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "...and a megabyte of escaped tabs, and of tabs and digits, under a private key's header in a transcript" \
+      "$?:$(read_and_replaced)" "0:scanned=1 replacements=0"
 
 # Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
 # the key's first line 76 bytes before the first cut, so its body falls in the
