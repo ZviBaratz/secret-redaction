@@ -307,10 +307,10 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # cut off after a line of base64 would be replaced as the last line of its
 # block and left anywhere else.
 #
-# The indentation after a line number is spaces, the marks of a quote
-# (LEAD_CHAR) and escaped tabs, read as a run of units (run_of_units): a space
-# or a mark costs no memory, and an escaped tab, an escape, about 76 bytes for
-# each byte of a run of them.
+# The indentation in front of a line number, and after it, is spaces, the marks
+# of a quote (LEAD_CHAR) and escaped tabs, read as a run of units (run_of_units):
+# a space or a mark costs no memory, and an escaped tab, an escape, about 76
+# bytes for each byte of a run of them.
 #
 # A LINE MAY END IN BLANKS, spaces and escaped tabs, before its line end: a
 # key pasted from an editor, or a YAML block. Each line's blanks are read in
@@ -328,8 +328,8 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 JSON_LINE_END_TABS_MAX = 8
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
 _JSON_LEAD_CHAR = rb"[ " + QUOTE_MARK + rb"]"
-_JSON_LINE_NUMBER = rb"(?:" + _JSON_LEAD_CHAR + rb"*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
 _JSON_INDENTATION = run_of_units(_JSON_LEAD_CHAR, rb"\\t")
+_JSON_LINE_NUMBER = rb"(?:" + _JSON_INDENTATION + rb"[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
 _JSON_BLANKS = rb"[ ]*(?:\\t[ ]*){0,%d}" % JSON_LINE_END_TABS_MAX
 _JSON_LINE_END = rb"(?:\\[nr\"]|\"|\r?(?m:$))"
 _JSON_LINE_LEAD = _JSON_BLANKS + _JSON_NEWLINE + _JSON_LINE_NUMBER + _JSON_INDENTATION

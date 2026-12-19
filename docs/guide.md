@@ -46,7 +46,8 @@ held a credential is still a JSON string. A second pass over redacted text chang
   signature are left alone.
 - **A private key quoted in a reply is read as one that is not.** `> ` may open every line, its
   blank line among them, once for each reply it was quoted in (`> > `, `>> `). The space after a
-  mark may be missing, and a line number may stand on either side of the marks.
+  mark may be missing, and a line number may stand on either side of the marks. A tab may stand
+  in front of the marks or the number, in a transcript (`\t`) too.
 - **`saml-request` and `vpn-auth-challenge` are not bearer credentials.** A SAML request names
   the identity provider, the service provider and the local endpoint, which is what a phishing
   payload is built from. The VPN challenge carries a session identifier. Both appear bare in a
@@ -561,12 +562,12 @@ it, to under two and a half times that line's size.
 What still costs memory for its length, measured on synthetic lines: a quoted run costs memory
 for its escapes only. A run of nothing but escapes costs 38 to about 120 bytes for each of its
 bytes, by the quoting and the kind of file (Python 3.10 and 3.14), no more than in v0.1.2: the
-same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript costs
-about 76 (3.14). In the scrub a private key costs about 700 bytes for each of its lines in a
-transcript and 540 in a text file (3.14). Since 0.1.4 no match reads more than 256 of them, so
-a longer key costs no more: its later lines are read in further matches of that size. A block
-with something to replace costs the scrub about five times its size while it is read, in a dry
-run as well. Since 0.1.4 a file's last line with no newline is
+same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript, or
+before its line number, costs about 76 (3.14). In the scrub a private key costs about 700 bytes
+for each of its lines in a transcript and 540 in a text file (3.14). Since 0.1.4 no match reads
+more than 256 of them, so a longer key costs no more: its later lines are read in further
+matches of that size. A block with something to replace costs the scrub about five times its
+size while it is read, in a dry run as well. Since 0.1.4 a file's last line with no newline is
 read with the block before it, so a long such line after a line with a credential costs about
 five times its length, where 0.1.3 read it as a block of its own and took two; a credential
 inside such a line costs five in both.
@@ -588,7 +589,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (219 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (439 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (445 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's
