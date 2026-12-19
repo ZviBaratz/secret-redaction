@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=436
+EXPECTED_ROWS=439
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -391,6 +391,8 @@ PGP_KEY_SPELLINGS=(
     "quoted, its blank line the mark alone|> $PGPHDR\\n>\\n> $PEMB64\\n> $PGPFTR|> $PGPHDR\\n><REDACTED:private-key>$PGPFTR"
     "quoted twice|> > $PGPHDR\\n> >\\n> > $PEMB64\\n> > $PGPFTR|> > $PGPHDR\\n> ><REDACTED:private-key>$PGPFTR"
     "quoted, with numbered lines|     1\\t> $PGPHDR\\n     2\\t> \\n     3\\t> $PEMB64\\n     4\\t> $PGPFTR|     1\\t> $PGPHDR\\n     2\\t><REDACTED:private-key>$PGPFTR"
+    "quoted, with line numbers inside the quote|>      1\\t$PGPHDR\\n>      2\\t\\n>      3\\t$PEMB64\\n>      4\\t$PGPFTR|>      1\\t$PGPHDR\\n>      2\\t<REDACTED:private-key>$PGPFTR"
+    "quoted, with a tab in front of every mark|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t> \\n\\t> $PEMB64\\n\\t> $PGPFTR|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t><REDACTED:private-key>$PGPFTR"
 )
 for spelling in "${PGP_KEY_SPELLINGS[@]}"; do
     without_name="${spelling#*|}"
@@ -2286,6 +2288,8 @@ quoted "> " <<< "$PGP_KEY_IN_A_MAIL" | sed 's/^> $/>/' > "$TX/quoted-mark-alone.
 quoted "> " <<< "$PGP_KEY_SCRUBBED" | sed 's/^> $/>/' > "$T/quoted-mark-alone.expected"
 quoted ">> " <<< "$PGP_KEY_IN_A_MAIL" > "$TX/quoted-twice.eml"
 quoted ">> " <<< "$PGP_KEY_SCRUBBED" > "$T/quoted-twice.expected"
+printf '>      1\t%s\n>      2\t\n>      3\t%s\n>      4\t%s\n' "$PGPHDR" "$PEMB64" "$PGPFTR" > "$TX/quoted-numbers-inside.eml"
+printf '>      1\t%s\n>      2\t\n>      3\t<REDACTED:private-key>\n>      4\t%s\n' "$PGPHDR" "$PGPFTR" > "$T/quoted-numbers-inside.expected"
 printf '> %s\n> \n> %s\n> %s\n> and then it stopped\n' "$PGPHDR" "$PEMB64" "$PEMB64" > "$TX/quoted-cut-off.eml"
 printf '> %s\n> \n> <REDACTED:private-key>\n> and then it stopped\n' "$PGPHDR" > "$T/quoted-cut-off.expected"
 printf '> %s\n> %s\n> %s\n> done\n' "$PEMHDR" "$PEMB64" "$PEMFTR" > "$TX/quoted-pem.eml"
@@ -2304,6 +2308,8 @@ check "a PGP private key quoted in a text file loses its body, and keeps its mar
 check "...and with its blank line the mark alone" \
       "$(same_or_differs "$TX/quoted-mark-alone.eml" "$T/quoted-mark-alone.expected")" "same"
 check "...and quoted twice" "$(same_or_differs "$TX/quoted-twice.eml" "$T/quoted-twice.expected")" "same"
+check "...and with line numbers inside the quote" \
+      "$(same_or_differs "$TX/quoted-numbers-inside.eml" "$T/quoted-numbers-inside.expected")" "same"
 check "...and cut off before its END line, with quoted prose after it, which stays" \
       "$(same_or_differs "$TX/quoted-cut-off.eml" "$T/quoted-cut-off.expected")" "same"
 check "...and a quoted PEM key too" "$(same_or_differs "$TX/quoted-pem.eml" "$T/quoted-pem.expected")" "same"
@@ -2317,7 +2323,7 @@ check "a private key whose every line opens with '# ' stays whole, as documented
       "$(same_or_differs "$TX/commented.sh" "$T/commented.expected")" "same"
 forget_record
 run_text --apply >/dev/null
-check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=10 replacements=0"
+check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=11 replacements=0"
 
 # The spellings above a PGP key's body that the transcript rows read, in a text file: one file each.
 fresh_text

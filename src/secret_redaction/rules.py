@@ -356,8 +356,9 @@ _EARLIER_PRIVATE_KEY_MARKER = re.escape(marker("private-key"))
 # a backslash, or a character outside ASCII spelled `\u00e9`.
 JSON_PGP_ARMOR_HEADER_ESCAPES_MAX = 64
 _JSON_PGP_ARMOR_HEADER_TEXT = rb'[^"\\\n]*(?:\\[^nr\n][^"\\\n]*){0,%d}' % JSON_PGP_ARMOR_HEADER_ESCAPES_MAX
-# The marks of a quoted blank line, up to the last one: the blanks after it are the next lead's.
-_JSON_BLANK_LINE_MARKS = rb"(?:" + _JSON_LEAD_CHAR + rb"*" + QUOTE_MARK + rb")?"
+# The marks of a quoted blank line, with what indents them, up to the last one: the blanks after it
+# are the next lead's. An escaped tab may stand in front of a mark here as on any other line.
+_JSON_BLANK_LINE_MARKS = rb"(?:" + _JSON_INDENTATION + QUOTE_MARK + rb")?"
 _JSON_PGP_ARMOR = (
     rb"(?:"
     + _AFTER_A_PGP_HEADER

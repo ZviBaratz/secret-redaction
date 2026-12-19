@@ -170,11 +170,12 @@ It also errs the other way, on purpose:
 
 - **A name in capitals is redacted whatever its value**, so `TOKENIZERS_PARALLELISM=false`
   comes out redacted.
-- **A line that quotes a key's header is cut after the header**, and a line of one word right
-  under a bare header, `>` in front of it or not, is dropped as if it were the key's. Under a PGP
+- **A line that quotes a key's header is cut after the header**, and under a bare header each
+  line of one word, `>` in front of it or not, is dropped as if it were the key's, up to the
+  first line that is anything else: a blank line, two words, a word with a hyphen. Under a PGP
   key's bare header every line that opens with `Version:`, `Comment:`, `MessageID:`, `Hash:` or
   `Charset:` is dropped, however many there are and whether or not a key follows, then a blank
-  line, and a line of one word under that.
+  line, and each line of one word under that.
 - **A value runs to the next whitespace.** Read over a transcript's JSON line, that is past the
   end of the string the value sits in, and the record's closing quote goes with it. A
   transcript belongs to the scrub, never to the filter.
@@ -587,7 +588,7 @@ The tests are state tables: shell scripts of one-line checks, each named for the
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
 - `scripts/test-redact-secrets.sh` (219 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (436 checks): the scrub.
+- `scripts/test-scrub-transcript-secrets.sh` (439 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

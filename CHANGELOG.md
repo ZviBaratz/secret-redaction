@@ -18,8 +18,8 @@ All notable changes to this project are documented here. The format follows
   marks are now read as indentation is, in the filter and in every form of the scrub, for a PGP
   key and a PEM one: once or nested (`> > `, `>> `), with a line number or without, and as the
   whole of a PGP key's blank line. The marks stay on the lines that stay. Another prefix (`# `,
-  `// `) is still not read; the guide lists it. As under a header that is not quoted, one word
-  alone on the quoted line under a header is taken for the key's.
+  `// `) is still not read; the guide lists it. As under a header that is not quoted, each line
+  of one word under a quoted header is taken for the key's, up to the first line that is not one.
 
 ## 0.1.5 - 2026-12-19
 
