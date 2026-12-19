@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=195
+EXPECTED_ROWS=196
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -753,16 +753,25 @@ check "a reader that leaves early ends the filter quietly, with a broken pipe's 
       "$(bash -c 'seq 1 200000 | "$0" 2>"$1" | head -n 1 >/dev/null; printf "%s:" "${PIPESTATUS[1]}"; wc -c <"$1" | tr -d " "' "$REDACT" "$T/stderr")" \
       "141:0"
 # An interrupt while it waits for input: no traceback, and the status a shell
-# gives a command ended by one.
+# gives a command ended by one. A signal the caller of this table ignores stays
+# ignored in every process started from it, and bash cannot reset it: a
+# background job of a script starts with SIGINT ignored. So the Python that
+# starts the filter puts SIGINT back to its default first, and the second row
+# holds that, whatever this table was started with.
 INTERRUPT_STATUS=130
-check "an interrupt ends the filter quietly, with an interrupt's status" \
-      "$("$PY" -c 'import signal, subprocess, sys, time
+interrupted_filter_outcome() {
+  "$PY" -c 'import signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 filter_process = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 time.sleep(1)
 filter_process.send_signal(signal.SIGINT)
 _, error_output = filter_process.communicate()
-print("%d:%d" % (filter_process.returncode, len(error_output)))' "$REDACT")" \
-      "$INTERRUPT_STATUS:0"
+print("%d:%d" % (filter_process.returncode, len(error_output)))' "$REDACT"
+}
+check "an interrupt ends the filter quietly, with an interrupt's status" \
+      "$(interrupted_filter_outcome)" "$INTERRUPT_STATUS:0"
+check "…and the row above holds when this table is started with SIGINT ignored" \
+      "$(trap '' INT; interrupted_filter_outcome)" "$INTERRUPT_STATUS:0"
 ln -s "$REDACT" "$T/redact-link"
 check "it runs through a symlink, from another directory" \
       "$(cd / && printf 'GH_TOKEN=abc\n' | "$T/redact-link")" "GH_TOKEN=<REDACTED:by-name>"
