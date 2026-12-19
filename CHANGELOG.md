@@ -24,7 +24,9 @@ All notable changes to this project are documented here. The format follows
   numbers**: `<tab>     1<tab>-----BEGIN …`, or the same behind a quote's mark (`<tab>> `). A
   transcript spells the tab as `\t`, and only spaces and `>` marks were read in front of a line
   number there. The tab is now read too, for a PEM key and a PGP one. The filter and the scrub of
-  a plain text file took these keys already.
+  a plain text file took these keys already. As behind any other line number, each line of one
+  word behind such a number, under a header, is now taken for the key's too, up to the first line
+  that is not one.
 
 ## 0.1.5 - 2026-12-19
 

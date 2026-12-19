@@ -316,8 +316,8 @@ KEY_SPELLINGS=(
     "indented|tls:\\n  key: |\\n    $PEMHDR\\n    $PEMB64\\n    $PEMB64\\n    $PEMFTR"
     "with CRLF line ends|$PEMHDR\\r\\n$PEMB64\\r\\n$PEMB64\\r\\n$PEMFTR"
     "quoted|> $PEMHDR\\n> $PEMB64\\n> $PEMB64\\n> $PEMFTR"
-    "with a tab in front of every line number|\\t     1\\t$PEMHDR\\n\\t     2\\t$PEMB64\\n\\t     3\\t$PEMB64\\n\\t     4\\t$PEMFTR"
-    "quoted, with a tab in front of every mark and a line number after it|\\t>      1\\t$PEMHDR\\n\\t>      2\\t$PEMB64\\n\\t>      3\\t$PEMB64\\n\\t>      4\\t$PEMFTR"
+    "with tabs in front of every line number, and after one|\\t     1\\t$PEMHDR\\n\\t\\t     2\\t$PEMB64\\n  \\t 3\\t\\t$PEMB64\\n\\t     4\\t$PEMFTR"
+    "quoted, with tabs around its marks and line numbers|\\t>      1\\t$PEMHDR\\n\\t\\t> 2\\t$PEMB64\\n> \\t 3\\t\\t$PEMB64\\n\\t>      4\\t$PEMFTR"
 )
 for spelling in "${KEY_SPELLINGS[@]}"; do
     fresh

@@ -172,11 +172,11 @@ It also errs the other way, on purpose:
 - **A name in capitals is redacted whatever its value**, so `TOKENIZERS_PARALLELISM=false`
   comes out redacted.
 - **A line that quotes a key's header is cut after the header**, and under a bare header each
-  line of one word, `>` in front of it or not, is dropped as if it were the key's, up to the
-  first line that is anything else: a blank line, two words, a word with a hyphen. Under a PGP
-  key's bare header every line that opens with `Version:`, `Comment:`, `MessageID:`, `Hash:` or
-  `Charset:` is dropped, however many there are and whether or not a key follows, then a blank
-  line, and each line of one word under that.
+  line of one word, with a line number or `>` in front of it or not, is dropped as if it were
+  the key's, up to the first line that is anything else: a blank line, two words, a word with a
+  hyphen. Under a PGP key's bare header every line that opens with `Version:`, `Comment:`,
+  `MessageID:`, `Hash:` or `Charset:` is dropped, however many there are and whether or not a
+  key follows, then a blank line, and each line of one word under that.
 - **A value runs to the next whitespace.** Read over a transcript's JSON line, that is past the
   end of the string the value sits in, and the record's closing quote goes with it. A
   transcript belongs to the scrub, never to the filter.
@@ -305,18 +305,18 @@ Knowingly accepted:
 
 - a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
   replaced. Exempting values that start with `/` would exempt base64 secrets too;
-- one word alone on the line under a private key's header (in a transcript, also under the blank
-  line after a PGP key's), the `>` marks of a quote in front of it or not, is taken for the key's
-  body, and in a plain text file so is one under the full lines of a key cut off before its END line: a
-  word, a path, a number, a setting with no value (`MODE=`), or a heredoc's `EOF` when the key's
-  last line is a full one. A line of 40 or more base64 characters there is read as one more full
-  line, and so is each such line after it, so the token under the last of them goes too. A header
-  followed by a line of several words is left
-  alone, and so is a second word. A numbered listing's empty line keeps its number when the
-  number has its tab or arrow, and so do a line number's digits at a file's end, where a write
-  may have stopped before the tab. So does a key's own last line when it is digits alone at a
-  file's end (or before a last `\r` there): a key cut off for good keeps it, at most 39 digits,
-  and a later read takes it once the END line follows;
+- one word alone on the line under a private key's header (in a transcript, also under the
+  blank line after a PGP key's), with a line number or the `>` marks of a quote in front of it
+  or not, is taken for the key's body, and in a plain text file so is one under the full lines
+  of a key cut off before its END line: a word, a path, a number, a setting with no value
+  (`MODE=`), or a heredoc's `EOF` when the key's last line is a full one. A line of 40 or more
+  base64 characters there is read as one more full line, and so is each such line after it, so
+  the token under the last of them goes too. A header followed by a line of several words is
+  left alone, and so is a second word. A numbered listing's empty line keeps its number when
+  the number has its tab or arrow, and so do a line number's digits at a file's end, where a
+  write may have stopped before the tab. So does a key's own last line when it is digits alone
+  at a file's end (or before a last `\r` there): a key cut off for good keeps it, at most 39
+  digits, and a later read takes it once the END line follows;
 - in a transcript, every line of one word under a key's lines is taken with them, as it was
   before 0.1.4, and now also one that ends in blanks. A line number alone, as on a numbered
   listing's empty line, is not read as a word there;
