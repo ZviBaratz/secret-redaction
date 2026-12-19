@@ -45,9 +45,10 @@ the capture itself, once on each side of it:
 Both tools read one table of shapes and names (`src/secret_redaction/rules.py`). A credential
 is recognised in two ways, because either alone leaks:
 
-- **By shape**, wherever it stands: GitHub, Anthropic, Slack, GitLab, Notion and Linear tokens,
-  AWS key ids, a `Bearer` value, a private key (PEM or armored PGP), a password in a
-  URL, an AWS secret key after its name, a SAML request, and the AWS Client VPN challenge.
+- **By shape**, wherever it stands: GitHub, Anthropic, OpenAI, Stripe, Slack, GitLab, Notion,
+  Linear and npm tokens, Google API keys, AWS key ids, a JWT, a `Bearer` value, an HTTP Basic
+  value, a private key (PEM or armored PGP), a password in a URL, an AWS secret key after its
+  name, a SAML request, and the AWS Client VPN challenge.
 - **By name**, for the credentials no shape describes: the value assigned to a name in capitals
   that holds `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY` or `CREDENTIAL`, or ends in
   `PAT`. Thirty-two hex characters are a secret after `MESSAGING_TOKEN=` and a checksum
@@ -61,7 +62,7 @@ Each tool then adds what its place needs:
 - **The scrub does not, and it leaves a value under 8 characters alone.** What it rewrites
   cannot be put back.
 
-`redact-secrets --rules` prints the 16 labels. [docs/guide.md](docs/guide.md) has each rule,
+`redact-secrets --rules` prints the 22 labels. [docs/guide.md](docs/guide.md) has each rule,
 what each tool is known to miss, and why.
 
 ## What it is not

@@ -376,6 +376,85 @@ URL_SHAPE_LABEL = "url-password"
 # block it makes the regex engine try a match at every byte.
 URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _URL_PASSWORD_AT_REST + _URL_PASSWORD_END
 
+# A TOKEN STANDS ALONE: what follows a key of a fixed length is none of the
+# characters a key or base64 holds. Read with no such end, `AIza` and 35
+# characters would be found inside a longer identifier, or a run of base64 (an
+# image in a transcript holds megabytes of it), and cut there.
+_ENDS_A_TOKEN = rb"(?![A-Za-z0-9_+/=-])"
+_BASE64URL_CHAR = rb"[A-Za-z0-9_-]"
+
+# A JWT IS THREE PARTS OF BASE64URL JOINED BY DOTS, the first two each a JSON
+# object, so each opens with `eyJ` (the base64 of `{"`). The signature has a
+# floor: an unsigned token, or a file's extension after a header and a payload
+# (`.json`), is left alone. Each part's floor counts the characters after `eyJ`
+# that the shortest object, `{"a":1}`, has.
+#
+# A PART IS READ FROM THE START OF ITS RUN. `eyJ` is base64url itself, so in a
+# run of base64url each `eyJ` would open a try that read to the run's end and
+# failed there for want of the dot: the square of the run's length. So an
+# `eyJ` with a base64url character before it opens no JWT, unless that
+# character ends an escape (`\n`, `\t`, `\r`), as at a line's start inside a
+# JSON string. The look behind follows the fixed string, which the regex
+# engine still looks for first.
+_JWT_OBJECT_START = rb"eyJ"
+_JWT_PART_MIN_CHARS = 7
+_JWT_SIGNATURE_MIN_CHARS = 16
+_JWT_OPENS_A_RUN = rb"(?:(?<!" + _BASE64URL_CHAR + _JWT_OBJECT_START + rb")|(?<=\\[nrt]" + _JWT_OBJECT_START + rb"))"
+_JWT_PART_TAIL = _BASE64URL_CHAR + rb"{%d,}" % _JWT_PART_MIN_CHARS
+_JWT = (
+    _JWT_OBJECT_START
+    + _JWT_OPENS_A_RUN
+    + _JWT_PART_TAIL
+    + rb"\."
+    + _JWT_OBJECT_START
+    + _JWT_PART_TAIL
+    + rb"\."
+    + _BASE64URL_CHAR
+    + rb"{%d,}" % _JWT_SIGNATURE_MIN_CHARS
+)
+
+# HTTP BASIC: the base64 of `user:password` after `Authorization: Basic`, as
+# curl -v and a request log print it. The header's name and the scheme are
+# kept; a header in lower case, as HTTP/2 prints it, is read too, and so is
+# `Proxy-Authorization`. Prose has the same words, so the value must look like
+# what a client sends: whole groups of four, the last of which may end in `=`
+# padding, at least BASIC_AUTH_MIN_CHARS long, with a capital, a digit, `+` or
+# `/` in it, and nothing after it that base64 or a plain `user:password` holds.
+# A word in lower case, `Authentication`, `<base64>` and `username:password`
+# all stay. A user and a password of six bytes or fewer together pass.
+#
+# THE PATTERN OPENS AT `uthorization:`, a fixed string, and a look behind it
+# reads the `A` or `a` in front: a pattern that opened with the class `[Aa]`
+# made the regex engine stop at every `a` of a block, and cost some ten times
+# as much. The letter stays outside the match, so it is kept as the rest of
+# the header's words are.
+BASIC_AUTH_MIN_CHARS = 12
+_BASIC_AUTH_HEADER_TAIL = rb"uthorization:"
+_BASIC_AUTH_VALUE = (
+    rb"(?=[A-Za-z0-9+/]*[A-Z0-9+/])"
+    + rb"(?:[A-Za-z0-9+/]{4}){%d,}" % (BASIC_AUTH_MIN_CHARS // 4)
+    + rb"(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?"
+    + rb"(?![A-Za-z0-9+/=_:-])"
+)
+
+
+def _basic_auth(space: bytes) -> bytes:
+    """Build the pattern of basic-auth for a place, given the blanks a header may hold there.
+
+    Parameters
+    ----------
+    space : bytes
+        A class of one blank: LINE_SPACE in a pipe, a space or a tab at rest.
+
+    Returns
+    -------
+    bytes
+        The pattern's source, which keeps the header's words in group `before`.
+    """
+    header = _BASIC_AUTH_HEADER_TAIL + rb"(?<=[Aa]" + _BASIC_AUTH_HEADER_TAIL + rb")"
+    return rb"(?P<before>" + header + space + rb"*[Bb]asic" + space + rb"+)" + _BASIC_AUTH_VALUE
+
+
 # The form of private-key inside a JSON string, read in steps. The ending can
 # match nothing, for a key cut off before its END line.
 _JSON_KEY_LINES_OF_A_STEP = rb"(?:" + _JSON_KEY_LINE + rb"){1,%d}" % KEY_LINES_PER_STEP
@@ -444,6 +523,17 @@ SHAPES: tuple[Shape, ...] = (
     Shape("gitlab-pat", rb"glpat-[A-Za-z0-9_-]{20,}"),
     Shape("notion-token", rb"ntn_[A-Za-z0-9]{40,}"),
     Shape("linear-key", rb"lin_api_[A-Za-z0-9]{30,}"),
+    # Two entries under one label, each opening with a fixed string: an
+    # alternation of the two openings made the regex engine stop at every `s`
+    # and `r` of a block.
+    Shape("stripe-key", rb"sk_(?:live|test)_[A-Za-z0-9]{16,}"),
+    Shape("stripe-key", rb"rk_live_[A-Za-z0-9]{16,}"),
+    Shape("openai-key", rb"sk-(?:proj|svcacct)-[A-Za-z0-9_-]{32,}"),
+    Shape("google-api-key", rb"AIza" + _BASE64URL_CHAR + rb"{35}" + _ENDS_A_TOKEN),
+    Shape("npm-token", rb"npm_[A-Za-z0-9]{36}" + _ENDS_A_TOKEN),
+    # Before bearer, so that a JWT after `Bearer` is named for what it is.
+    Shape("jwt", _JWT),
+    Shape("basic-auth", in_a_pipe=_basic_auth(LINE_SPACE), at_rest=_basic_auth(rb"[ \t]")),
     # The floor of 20 keeps a bare `SAMLRequest=` in prose as it is.
     Shape("saml-request", rb"(?P<before>SAMLRequest=)[A-Za-z0-9%+/=_-]{20,}"),
     Shape(

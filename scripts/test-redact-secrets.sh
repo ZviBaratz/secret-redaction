@@ -37,8 +37,8 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=196
-EXPECTED_RULES=16
+EXPECTED_ROWS=214
+EXPECTED_RULES=22
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
 trap 'rm -rf "$T"' EXIT
@@ -182,6 +182,37 @@ check "aws temporary key id" "$(red "id=$ASIA_ID")" "id=<REDACTED:aws-temp-key-i
 check "gitlab token" "$(red "tok=$GLPAT")" "tok=<REDACTED:gitlab-pat>"
 check "aws secret key, its name kept" \
       "$(red "aws_secret_access_key = $AWS_SECRET_VALUE")" "aws_secret_access_key = <REDACTED:aws-secret>"
+
+# Six shapes that printed bare, with no name in front, passed both tools. Each
+# value is assembled, as above. The OpenAI keys hold `_` and `-`, which are in
+# their alphabet; the Basic value is the base64 of a user and a password, as a
+# client sends it.
+STRIPE_LIVE="sk_live_$(printf 'S%.0s' {1..24})"
+STRIPE_TEST="sk_test_$(printf 'T%.0s' {1..24})"
+STRIPE_RESTRICTED="rk_live_$(printf 'R%.0s' {1..24})"
+OPENAI_PROJECT="sk-proj-$(printf 'P%.0s' {1..20})_-$(printf 'Q%.0s' {1..20})"
+OPENAI_SERVICE="sk-svcacct-$(printf 'V%.0s' {1..40})"
+GOOGLE_KEY="AIza$(printf 'G%.0s' {1..30})_-$(printf 'g%.0s' {1..3})"
+NPM_TOKEN="npm_$(printf 'N%.0s' {1..36})"
+JWT="eyJ$(printf 'h%.0s' {1..20}).eyJ$(printf 'p%.0s' {1..30}).$(printf 's%.0s' {1..40})_-x"
+BASIC_VALUE="$(printf 'user:%s' "$HEX32" | base64 | tr -d '\n')"
+check "stripe live secret key" "$(red "key=$STRIPE_LIVE")" "key=<REDACTED:stripe-key>"
+check "…and a test key, and a restricted key" \
+      "$(red "$STRIPE_TEST and $STRIPE_RESTRICTED")" "<REDACTED:stripe-key> and <REDACTED:stripe-key>"
+check "openai project key, bare in prose" "$(red "see $OPENAI_PROJECT here")" "see <REDACTED:openai-key> here"
+check "…and a service account's key" "$(red "key=$OPENAI_SERVICE")" "key=<REDACTED:openai-key>"
+check "google api key in a URL, the parameters after it kept" \
+      "$(red "GET /maps/api?key=$GOOGLE_KEY&lang=en")" "GET /maps/api?key=<REDACTED:google-api-key>&lang=en"
+check "npm token, as .npmrc holds it" \
+      "$(red "//registry.npmjs.org/:_authToken=$NPM_TOKEN")" "//registry.npmjs.org/:_authToken=<REDACTED:npm-token>"
+check "a JWT, bare in prose" "$(red "token $JWT here")" "token <REDACTED:jwt> here"
+check "…and after Bearer, which keeps its word" \
+      "$(red "Authorization: Bearer $JWT")" "Authorization: Bearer <REDACTED:jwt>"
+check "an HTTP Basic value, its header's words kept" \
+      "$(red "> Authorization: Basic $BASIC_VALUE")" "> Authorization: Basic <REDACTED:basic-auth>"
+check "…in lower case, as HTTP/2 prints a header, and after Proxy-" \
+      "$(red "authorization: Basic $BASIC_VALUE; Proxy-Authorization: Basic $BASIC_VALUE")" \
+      "authorization: Basic <REDACTED:basic-auth>; Proxy-Authorization: Basic <REDACTED:basic-auth>"
 # A label the filter advertises and no row expects is a rule nothing here pins.
 labels_without_a_row=""
 for label in $("$REDACT" --rules); do
@@ -266,6 +297,31 @@ check "an empty SAMLRequest is prose" "$(red 'SAMLRequest=')"   'SAMLRequest='
 check "the word SAMLRequest in prose" \
       "$(red 'the SAMLRequest parameter is described in the SAML 2.0 spec')" \
       'the SAMLRequest parameter is described in the SAML 2.0 spec'
+# The six shapes of issue 1, each next to what looks like it and is not a
+# credential: a prefix with a short or an identifier's tail, a run longer than
+# a key, a JWT with no signature, and the words of a Basic header in prose.
+OTHER_STRIPE_PREFIXES="rk_test_$(printf 'R%.0s' {1..24}) pk_live_$(printf 'K%.0s' {1..24})"
+check "a Stripe prefix with a short tail, or an identifier's, stays, and so do the prefixes not read" \
+      "$(red "sk_test_ and sk_live_short and rk_live_mode_is_enabled_here and $OTHER_STRIPE_PREFIXES")" \
+      "sk_test_ and sk_live_short and rk_live_mode_is_enabled_here and $OTHER_STRIPE_PREFIXES"
+check "an OpenAI prefix with a short tail, or a placeholder's, stays" \
+      "$(red 'sk-proj-short and sk-svcacct-your-key-goes-here')" 'sk-proj-short and sk-svcacct-your-key-goes-here'
+LONGER_THAN_A_GOOGLE_KEY="AIza$(printf 'G%.0s' {1..40})"
+check "AIza with fewer than 35 after it, or more, stays" \
+      "$(red "AIzaShortOne and $LONGER_THAN_A_GOOGLE_KEY")" "AIzaShortOne and $LONGER_THAN_A_GOOGLE_KEY"
+LONGER_THAN_AN_NPM_TOKEN="npm_$(printf 'N%.0s' {1..40})"
+check "npm's own variables, and npm_ with more than 36 after it, stay" \
+      "$(red "npm_config_registry=https://r.example npm_package_version=1.2.3 $LONGER_THAN_AN_NPM_TOKEN")" \
+      "npm_config_registry=https://r.example npm_package_version=1.2.3 $LONGER_THAN_AN_NPM_TOKEN"
+JWT_UNSIGNED="eyJ$(printf 'h%.0s' {1..20}).eyJ$(printf 'p%.0s' {1..30})."
+check "eyJ in prose, a JWT with no signature or a file's extension after it, and one glued to a word, stay" \
+      "$(red "eyJ is how JSON opens in base64; $JWT_UNSIGNED and ${JWT_UNSIGNED}json and glued_$JWT")" \
+      "eyJ is how JSON opens in base64; $JWT_UNSIGNED and ${JWT_UNSIGNED}json and glued_$JWT"
+check "a Basic header in prose, or with a placeholder or a plain user and password, stays" \
+      "$(red 'Authorization: Basic auth; Authorization: Basic Authentication; Authorization: Basic <base64>; Authorization: Basic username:password')" \
+      'Authorization: Basic auth; Authorization: Basic Authentication; Authorization: Basic <base64>; Authorization: Basic username:password'
+check "…and a word whose length is a multiple of four, in lower case" \
+      "$(red 'Authorization: Basic passwordpassword')" 'Authorization: Basic passwordpassword'
 check "empty input"          "$(printf '' | "$REDACT")"     ""
 # Streaming filter: it must not swallow the command's status.
 check "exit status survives the pipe" \
@@ -659,6 +715,21 @@ check "…and the line comes out as before: the first value replaced, to the lin
 # the name's value is a bare one, and ends at the first blank.
 check "…and an assignment whose opening quote never closes loses a bare value, no more" \
       "$(red '"DB_PASSWORD=opening and never closing')" '"DB_PASSWORD=<REDACTED:by-name> and never closing'
+
+# A JWT's first part runs up to its dot, and `eyJ` is base64url itself. Tried
+# at every `eyJ` in a run of them, each try read on to the run's end before
+# failing for want of the dot: the square of the run. A part is read only from
+# the start of its run, so the run is read once. Three lines: `eyJ` repeated,
+# parts joined by dots whose signature is too short, and Basic headers one
+# after another, each with a value no rule takes.
+"$PY" -c 'import sys
+REPEATS = 300_000
+sys.stdout.write("eyJ" * REPEATS + "\n")
+sys.stdout.write("eyJabcdefgh." * (REPEATS // 4) + "\n")
+sys.stdout.write("Authorization: Basic " * (REPEATS // 6) + "\n")' > "$T/runs-of-jwt-parts.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/runs-of-jwt-parts.txt" > "$T/runs-of-jwt-parts.out" 2>&1
+check "a megabyte of eyJ, of a JWT's parts, and of Basic headers is filtered in seconds, and left as it was" \
+      "$?:$(cmp -s "$T/runs-of-jwt-parts.txt" "$T/runs-of-jwt-parts.out" && echo same || echo differs)" "0:same"
 
 echo
 echo "=== memory: a long quoted run is read in memory that does not grow with it ==="
