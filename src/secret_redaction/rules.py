@@ -73,12 +73,24 @@ class Place(enum.Enum):
     AT_REST = "at rest"
 
 
+class KeySteps(NamedTuple):
+    """How a private key's form at rest goes on from the lines its rule's pattern read (KEY_LINES_PER_STEP)."""
+
+    # At most KEY_LINES_PER_STEP more of the key's lines, tried where the last step ended.
+    more_lines: re.Pattern[bytes]
+    # What must follow the key's last line. It may take the last of the key, and keep a group `after`.
+    ending: re.Pattern[bytes]
+
+
 class Rule(NamedTuple):
     """A compiled rule: its label, its pattern, and the template that replaces a match."""
 
     label: str
     pattern: re.Pattern[bytes]
     replacement: bytes
+    # Only for a form of private-key at rest, which is read in steps (key_steps). The pattern is
+    # then the form's opening: the header, what is kept, and the key's first lines.
+    key_steps: KeySteps | None = None
 
 
 def compile_rule(label: str, pattern: bytes, flags: int = 0) -> Rule:
@@ -108,16 +120,50 @@ def compile_rule(label: str, pattern: bytes, flags: int = 0) -> Rule:
     return Rule(label, compiled, kept_before + marker(label) + kept_after)
 
 
+class KeyForm(NamedTuple):
+    """One form of private-key at rest, as the sources of the three patterns its steps are read with.
+
+    See KEY_LINES_PER_STEP for why a key is read in steps, and key_steps for how.
+    """
+
+    # The header, what is kept of it (group `before`), and the key's first lines.
+    opening: bytes
+    # More of the key's lines, from where the last step ended.
+    more_lines: bytes
+    # What must follow the key's last line.
+    ending: bytes
+
+
+def compile_key_rule(label: str, form: KeyForm) -> Rule:
+    """Compile a form of private-key at rest into a rule that is read in steps.
+
+    Parameters
+    ----------
+    label : str
+        The rule's label, which goes into the marker.
+    form : KeyForm
+        The sources of the form's three patterns.
+
+    Returns
+    -------
+    Rule
+        The rule: its pattern is the form's opening, its template keeps the
+        opening's `before` group, and its key_steps hold the other two patterns.
+    """
+    opening_rule = compile_rule(label, form.opening)
+    return opening_rule._replace(key_steps=KeySteps(re.compile(form.more_lines), re.compile(form.ending)))
+
+
 class Shape(NamedTuple):
     """One credential shape: its label, and its pattern in each place it is read."""
 
     label: str
     in_a_pipe: bytes
-    # None when the pattern is the same in both places.
-    at_rest: bytes | None = None
+    # None when the pattern is the same in both places. A KeyForm for a shape read in steps there.
+    at_rest: bytes | KeyForm | None = None
 
-    def pattern_for(self, place: Place) -> bytes:
-        """Give the pattern for a place.
+    def rule_for(self, place: Place) -> Rule:
+        """Compile the shape's rule for a place.
 
         Parameters
         ----------
@@ -126,12 +172,14 @@ class Shape(NamedTuple):
 
         Returns
         -------
-        bytes
-            The regular expression's source.
+        Rule
+            The compiled rule: one read in steps, for a KeyForm at rest.
         """
-        if place is Place.AT_REST and self.at_rest is not None:
-            return self.at_rest
-        return self.in_a_pipe
+        if place is not Place.AT_REST or self.at_rest is None:
+            return compile_rule(self.label, self.in_a_pipe)
+        if isinstance(self.at_rest, KeyForm):
+            return compile_key_rule(self.label, self.at_rest)
+        return compile_rule(self.label, self.at_rest)
 
 
 # Whitespace inside a line. A pipe's rules run over many lines at a time, so no
@@ -205,25 +253,26 @@ PGP_ARMOR_HEADER_NAME = rb"(?:Version|Comment|MessageID|Hash|Charset):"
 # Each header line read keeps state in the regex engine, so their count is bounded.
 PGP_ARMOR_HEADERS_MAX = 16
 _BASE64_RUN = rb"[A-Za-z0-9+/=]+"
-# A KEY'S LINES ARE READ UP TO KEY_LINES_MAX, in every form at rest. Each turn
-# of the repeat that reads a line keeps state, some 300 bytes for each byte of
-# a line two bytes long, and a transcript record is not bounded by a block: a
-# header followed by 2 MiB of such lines would cost some 600 MB. A 16384-bit
-# RSA key is about 200 lines of 64. An armored PGP key holds its subkeys too,
-# the last of them at its end: with RSA-4096 keys, four subkeys pass the bound.
-# A key longer than this keeps the lines past it. The whole text form needs
-# the END line right after the last line it reads, so it leaves such a key to
-# the cut-off form, or whole. The transcript form needs no END line: it takes
-# the first lines, and since it reads its own marker after a header, a later
-# read of the file takes up to as many more. In a text file the cut-off form
-# takes the first lines, and the whole form, which reads the marker the cut-off
-# form left, takes the rest at a later read if it is no longer than
-# KEY_LINES_MAX lines and its END line follows; a longer rest stays. The scrub
-# reads a file again when it changes or when a new version runs. In a text file
-# a key of more than KEY_LINES_MAX lines whose first line is shorter than
-# CUT_OFF_KEY_FULL_LINE_CHARS stays whole: the whole form stops before its END
-# line, and the cut-off form needs a full first line.
-KEY_LINES_MAX = 256
+# A KEY'S LINES ARE READ KEY_LINES_PER_STEP AT A STEP, in every form at rest,
+# and a form goes on step after step until the key ends: a key keeps no line
+# for being long. Each turn of the repeat that reads a line keeps state until
+# its match ends, some 300 bytes for each byte of a line two bytes long, and a
+# transcript record is not bounded by a block: a header followed by 2 MiB of
+# such lines, read in one match, would cost some 600 MB. So a form is three
+# patterns (KeyForm). Its opening reads the header and the key's first lines.
+# Its more_lines reads further lines from where the last step ended, as often
+# as it matches. Its ending reads what must follow the last line. No match
+# reads more than KEY_LINES_PER_STEP lines, and each lets its state go before
+# the next begins, so a key of any length costs the memory of one step
+# (key_steps, which also says why the steps read what one pattern with no
+# bound on its repeat would).
+#
+# A 16384-bit RSA key is about 200 lines of 64: one step. An armored PGP key
+# holds its subkeys too, the secret ones last: with one user id and no one
+# else's signature, an RSA-4096 key with four subkeys is 262 lines and with
+# five 324, and each signature or user id adds to it. v0.1.4 read one step of
+# a key and no more: a longer key kept its later lines at rest.
+KEY_LINES_PER_STEP = 256
 # The arrow some file-reading tools print after a line number, as bytes.
 LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 
@@ -274,10 +323,11 @@ _JSON_KEY_LINE = (
     _JSON_LINE_LEAD + _JSON_NOT_A_LINE_NUMBER + _BASE64_RUN + rb"(?=" + _JSON_BLANKS + _JSON_LINE_END + rb")"
 )
 # A KEY AN EARLIER VERSION PARTLY REPLACED: v0.1.3 ended a key in a transcript
-# at the first line that ended in a blank, put its marker right after the
-# header, and left the lines from there on. The transcript form reads such a
-# marker as part of the key, so the next full read takes the rest. A marker
-# with no key line after it is left as it is, so the output stays a fixed point.
+# at the first line that ended in a blank, and v0.1.4 at its 256th line. Each
+# put its marker right after the header and left the lines from there on. The
+# transcript form reads such a marker as part of the key, so the next full read
+# takes the rest. A marker with no key line after it is left as it is, so the
+# output stays a fixed point.
 # The whole text form reads the marker too: see _TEXT_EARLIER_PRIVATE_KEY_MARKER.
 _EARLIER_PRIVATE_KEY_MARKER = re.escape(marker("private-key"))
 
@@ -326,6 +376,24 @@ URL_SHAPE_LABEL = "url-password"
 # block it makes the regex engine try a match at every byte.
 URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _URL_PASSWORD_AT_REST + _URL_PASSWORD_END
 
+# The form of private-key inside a JSON string, read in steps. The ending can
+# match nothing, for a key cut off before its END line.
+_JSON_KEY_LINES_OF_A_STEP = rb"(?:" + _JSON_KEY_LINE + rb"){1,%d}" % KEY_LINES_PER_STEP
+JSON_PRIVATE_KEY_FORM = KeyForm(
+    opening=(
+        rb"(?P<before>"
+        + PRIVATE_KEY_BEGIN
+        + _JSON_PGP_ARMOR
+        + rb")"
+        + rb"(?:"
+        + _EARLIER_PRIVATE_KEY_MARKER
+        + rb")?"
+        + _JSON_KEY_LINES_OF_A_STEP
+    ),
+    more_lines=_JSON_KEY_LINES_OF_A_STEP,
+    ending=rb"(?:" + _JSON_LINE_LEAD + rb"(?P<after>" + PRIVATE_KEY_END + rb"))?",
+)
+
 # Longest and most specific first, so a broader pattern cannot take half of a
 # narrower one's match.
 #
@@ -354,7 +422,8 @@ URL_PASSWORD_ENDING_AT_REST = re.escape(URL_SCHEME_END) + _URL_USER_AT_REST + _U
 # record and take its closing quote, so there the body is matched as what a
 # key inside a JSON string is: lines of base64 after escaped newlines
 # (_JSON_KEY_LINE), up to the END marker, which is kept. At least one line is
-# required: without it a header quoted in prose would gain a marker.
+# required: without it a header quoted in prose would gain a marker. It is
+# read in steps (JSON_PRIVATE_KEY_FORM, KEY_LINES_PER_STEP).
 #
 # url-password takes any scheme. A database's address
 # (`postgres://app:password@host/db`) is the one credential in an environment
@@ -390,23 +459,7 @@ SHAPES: tuple[Shape, ...] = (
     Shape(
         "private-key",
         in_a_pipe=rb"(?P<before>" + PRIVATE_KEY_BEGIN + rb").*",
-        at_rest=(
-            rb"(?P<before>"
-            + PRIVATE_KEY_BEGIN
-            + _JSON_PGP_ARMOR
-            + rb")"
-            + rb"(?:"
-            + _EARLIER_PRIVATE_KEY_MARKER
-            + rb")?"
-            + rb"(?:"
-            + _JSON_KEY_LINE
-            + rb"){1,%d}" % KEY_LINES_MAX
-            + rb"(?:"
-            + _JSON_LINE_LEAD
-            + rb"(?P<after>"
-            + PRIVATE_KEY_END
-            + rb"))?"
-        ),
+        at_rest=JSON_PRIVATE_KEY_FORM,
     ),
     Shape(
         URL_SHAPE_LABEL,
@@ -444,23 +497,28 @@ SHAPES: tuple[Shape, ...] = (
 # engine try every way for every line: three to the power of a key's lines at
 # two spaces of indentation.
 #
-# The key's lines are read up to KEY_LINES_MAX, so a longer key's END line
-# comes too late for this form, which leaves it to the cut-off form below.
+# The key's lines are read in steps (KEY_LINES_PER_STEP), and the END line is
+# looked for once no further line is one of a key's. A key's line is base64 up
+# to its line break, blanks before the break allowed, and carries its own look
+# ahead for that break, so that a step can end at any line: a line is then a
+# key's or an END line, never both, and no END line follows an earlier line
+# when none follows the last. In v0.1.4 only the next line's break, or the END
+# line's, held a line to that, and the digits of a numbered END line's number
+# were read as one more line, then given back. The same lines are taken.
 #
 # A KEY THE SCRUB PARTLY REPLACED in a file read as text: the cut-off form took
-# a key's first lines, from a file still being written or past KEY_LINES_MAX,
-# and put its marker on the line under the header. This form reads that marker
-# as the key's start, alone on its line or with the rest of a line written
-# after the run right after it, so a later read takes the lines under it once
-# the key's END line is there, and the key keeps one marker. Only this form
-# reads it: it takes only lines of _BASE64_RUN (a word, a path or a setting
-# such as PORT=8080 as well as a key's line) that an END line closes within
-# KEY_LINES_MAX lines, as it would have at a first read had the key been no
-# longer. So what the cut-off form left after a key's last line stays, unless
-# such an END line closes it, and then one more read takes it. A marker with no
-# key line under it is left as it is, and the output stays a fixed point. The
-# cut-off form does not read the marker: under it, each later read would take
-# what follows a key's last line.
+# a key's first lines, from a file still being written (or, in v0.1.4, past
+# its 256th line), and put its marker on the line under the header. This form
+# reads that marker as the key's start, alone on its line or with the rest of
+# a line written after the run right after it, so a later read takes the lines
+# under it once the key's END line is there, and the key keeps one marker. Only
+# this form reads it: it takes only lines of _BASE64_RUN (a word, a path or a
+# setting such as PORT=8080 as well as a key's line) that an END line closes,
+# as it would have at a first read. So what the cut-off form left after a key's
+# last line stays, unless such an END line closes it, and then one more read
+# takes it. A marker with no key line under it is left as it is, and the output
+# stays a fixed point. The cut-off form does not read the marker: under it,
+# each later read would take what follows a key's last line.
 LINE_NUMBER = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb")"
 KEY_LINE_LEAD = rb"[ \t]*(?:" + LINE_NUMBER + rb"[ \t]*)?"
 _TEXT_KEY_LINE_BREAK = rb"[ \t]*\r?\n" + KEY_LINE_LEAD
@@ -478,22 +536,23 @@ _TEXT_PGP_ARMOR = (
     + rb"){0,%d})?" % PGP_ARMOR_HEADERS_MAX
 )
 _TEXT_EARLIER_PRIVATE_KEY_MARKER = rb"(?:" + _EARLIER_PRIVATE_KEY_MARKER + rb"(?:" + _TEXT_KEY_LINE_BREAK + rb")?)?"
-TEXT_PRIVATE_KEY_PATTERN = (
-    rb"(?P<before>"
-    + PRIVATE_KEY_BEGIN
-    + _TEXT_PGP_ARMOR
-    + _TEXT_KEY_LINE_BREAK
-    + rb")"
-    + _TEXT_EARLIER_PRIVATE_KEY_MARKER
-    + _BASE64_RUN
-    + rb"(?:"
-    + _TEXT_KEY_LINE_BREAK
-    + _BASE64_RUN
-    + rb"){0,%d}" % (KEY_LINES_MAX - 1)
-    + rb"(?="
-    + _TEXT_KEY_LINE_BREAK
-    + PRIVATE_KEY_END
-    + rb")"
+_TEXT_KEY_LINE = _BASE64_RUN + rb"(?=[ \t]*\r?\n)"
+_TEXT_KEY_LINE_AFTER_ANOTHER = _TEXT_KEY_LINE_BREAK + _TEXT_KEY_LINE
+TEXT_PRIVATE_KEY_FORM = KeyForm(
+    opening=(
+        rb"(?P<before>"
+        + PRIVATE_KEY_BEGIN
+        + _TEXT_PGP_ARMOR
+        + _TEXT_KEY_LINE_BREAK
+        + rb")"
+        + _TEXT_EARLIER_PRIVATE_KEY_MARKER
+        + _TEXT_KEY_LINE
+        + rb"(?:"
+        + _TEXT_KEY_LINE_AFTER_ANOTHER
+        + rb"){0,%d}" % (KEY_LINES_PER_STEP - 1)
+    ),
+    more_lines=rb"(?:" + _TEXT_KEY_LINE_AFTER_ANOTHER + rb"){1,%d}" % KEY_LINES_PER_STEP,
+    ending=rb"(?=" + _TEXT_KEY_LINE_BREAK + PRIVATE_KEY_END + rb")",
 )
 
 # A KEY CUT OFF BEFORE ITS END LINE, in a file read as plain text: output that
@@ -519,35 +578,54 @@ TEXT_PRIVATE_KEY_PATTERN = (
 # tab or arrow keeps the digits on their own line under the marker, where the
 # whole form reads them as that line's number once the rest is written.
 #
-# Every line taken is base64 to its end, blanks after it allowed: each line
-# but the last is held to that by the line break that opens the next one, and
-# the last by the lookahead, at a line end or the block's end, with a `\r`
-# before the end allowed: a file of `\r\n` line ends cut between a line's `\r`
-# and its `\n` (every block but a file's last ends in `\n`). The header is
-# kept, the body becomes one line indented as its first line was, and what
-# follows the body stays. Each lead reads one way, as above, and no full line
-# can be read as part of its neighbour: a full line holds no blank, line break
-# or `=`, which is where one ends.
+# Every line taken is base64 to its end, blanks after it allowed, at a line
+# end or the block's end, with a `\r` before the end allowed: a file of `\r\n`
+# line ends cut between a line's `\r` and its `\n` (every block but a file's
+# last ends in `\n`). A full line is held to that by its own lookahead, which
+# also lets the `=` padding of the key's last full line stand before the line's
+# end, and the last line by the ending's. The header is kept, the body becomes
+# one line indented as its first line was, and what follows the body stays.
+# Each lead reads one way, as above, and no full line can be read as part of
+# its neighbour: a full line holds no blank, line break or `=`, which is where
+# one ends.
+#
+# The full lines are read in steps (KEY_LINES_PER_STEP). A full line carries
+# its lookahead so that a step can end at any of them: the ending then matches
+# after every count of full lines, and takes the most. In v0.1.4 the one
+# lookahead stood at the pattern's end, and a full line with words after it was
+# read, then given back for want of a line end. The same lines are taken.
 CUT_OFF_KEY_FULL_LINE_CHARS = 40
-_CUT_OFF_KEY_FULL_LINE = rb"[A-Za-z0-9+/]{%d,}" % CUT_OFF_KEY_FULL_LINE_CHARS
+_TEXT_LINE_END = rb"[ \t]*(?:\r?\n|\r?\Z)"
+_CUT_OFF_KEY_PADDING = rb"={1,2}"
+_CUT_OFF_KEY_FULL_LINE_END_AHEAD = rb"(?=(?:" + _CUT_OFF_KEY_PADDING + rb")?" + _TEXT_LINE_END + rb")"
+_CUT_OFF_KEY_FULL_LINE = rb"[A-Za-z0-9+/]{%d,}" % CUT_OFF_KEY_FULL_LINE_CHARS + _CUT_OFF_KEY_FULL_LINE_END_AHEAD
+_CUT_OFF_KEY_FULL_LINE_AFTER_ANOTHER = _TEXT_KEY_LINE_BREAK + _CUT_OFF_KEY_FULL_LINE
 _LINE_NUMBER_OR_ITS_DIGITS_AT_THE_END = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb"|\r?\Z)"
 _CUT_OFF_KEY_LAST_LINE = rb"(?!" + _LINE_NUMBER_OR_ITS_DIGITS_AT_THE_END + rb")[A-Za-z0-9+/]+={0,2}"
-TEXT_CUT_OFF_PRIVATE_KEY_PATTERN = (
-    rb"(?P<before>"
-    + PRIVATE_KEY_BEGIN
-    + _TEXT_PGP_ARMOR
-    + _TEXT_KEY_LINE_BREAK
-    + rb")"
-    + _CUT_OFF_KEY_FULL_LINE
-    + rb"(?:"
-    + _TEXT_KEY_LINE_BREAK
-    + _CUT_OFF_KEY_FULL_LINE
-    + rb"){0,%d}" % (KEY_LINES_MAX - 2)
-    + rb"(?:={1,2}|"
-    + _TEXT_KEY_LINE_BREAK
-    + _CUT_OFF_KEY_LAST_LINE
-    + rb")?"
-    + rb"(?=[ \t]*(?:\r?\n|\r?\Z))"
+TEXT_CUT_OFF_PRIVATE_KEY_FORM = KeyForm(
+    opening=(
+        rb"(?P<before>"
+        + PRIVATE_KEY_BEGIN
+        + _TEXT_PGP_ARMOR
+        + _TEXT_KEY_LINE_BREAK
+        + rb")"
+        + _CUT_OFF_KEY_FULL_LINE
+        + rb"(?:"
+        + _CUT_OFF_KEY_FULL_LINE_AFTER_ANOTHER
+        + rb"){0,%d}" % (KEY_LINES_PER_STEP - 1)
+    ),
+    more_lines=rb"(?:" + _CUT_OFF_KEY_FULL_LINE_AFTER_ANOTHER + rb"){1,%d}" % KEY_LINES_PER_STEP,
+    ending=(
+        rb"(?:"
+        + _CUT_OFF_KEY_PADDING
+        + rb"|"
+        + _TEXT_KEY_LINE_BREAK
+        + _CUT_OFF_KEY_LAST_LINE
+        + rb")?"
+        + rb"(?="
+        + _TEXT_LINE_END
+        + rb")"
+    ),
 )
 PRIVATE_KEY_LABEL = "private-key"
 
@@ -566,7 +644,7 @@ def shape_rules(place: Place) -> tuple[Rule, ...]:
     tuple of Rule
         One rule per shape.
     """
-    return tuple(compile_rule(shape.label, shape.pattern_for(place)) for shape in SHAPES)
+    return tuple(shape.rule_for(place) for shape in SHAPES)
 
 
 @functools.cache
@@ -587,8 +665,8 @@ def text_shape_rules() -> tuple[Rule, ...]:
     for rule in shape_rules(Place.AT_REST):
         rules.append(rule)
         if rule.label == PRIVATE_KEY_LABEL:
-            rules.append(compile_rule(PRIVATE_KEY_LABEL, TEXT_PRIVATE_KEY_PATTERN))
-            rules.append(compile_rule(PRIVATE_KEY_LABEL, TEXT_CUT_OFF_PRIVATE_KEY_PATTERN))
+            rules.append(compile_key_rule(PRIVATE_KEY_LABEL, TEXT_PRIVATE_KEY_FORM))
+            rules.append(compile_key_rule(PRIVATE_KEY_LABEL, TEXT_CUT_OFF_PRIVATE_KEY_FORM))
     return tuple(rules)
 
 

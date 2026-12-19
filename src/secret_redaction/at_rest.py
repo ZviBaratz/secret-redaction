@@ -36,7 +36,10 @@ the whole file would be and memory does not grow with the file.
 
 HOW A BLOCK IS SEARCHED. What a rule replaces is defined by its pattern,
 substituted over the whole block. A rule that starts with a fixed string is
-run exactly so. Three rules start with a class instead, and run so they make
+run exactly so, but the forms of private-key: a key's lines are read in steps,
+so that a key of any length is taken whole in the memory of one step, which
+gives what one pattern with no bound on a key's lines would (key_steps).
+Three rules start with a class instead, and run so they make
 the regex engine try a match at every byte: url-password and the two name
 rules. Each of those is tried only where a fixed string says a match could be,
 with its own pattern (anchored), which gives the same replacements, and on
@@ -55,7 +58,7 @@ import re
 from collections.abc import Callable, Iterator
 from typing import BinaryIO, NamedTuple
 
-from secret_redaction import anchored, roots, rules
+from secret_redaction import anchored, key_steps, roots, rules
 
 # Read and rewrite in blocks this size, each cut at a newline. Small enough
 # that memory stays flat whatever a transcript weighs, large enough that the
@@ -258,7 +261,8 @@ def scrub(
 
     Each rule replaces what its pattern, substituted over the whole block,
     would replace. A rule with an anchor is tried only where it could match,
-    which gives the same replacements (anchored).
+    which gives the same replacements (anchored). A form of private-key is
+    read in steps, and replaces a key of any length whole (key_steps).
 
     A shape is counted under its label. A name-rule hit is counted under the
     VARIABLE'S NAME, never under `by-name`: a dry run then lists exactly which
@@ -287,7 +291,9 @@ def scrub(
     counts: collections.Counter[str] = collections.Counter()
     for rule in shapes:
         shape_anchor = _ANCHOR_OF_SHAPE.get(rule)
-        if shape_anchor is None:
+        if rule.key_steps is not None:
+            data, replaced = key_steps.substitute(data, rule)
+        elif shape_anchor is None:
             data, replaced = rule.pattern.subn(rule.replacement, data)
         else:
             fill_template = functools.partial(_filled_template, template=rule.replacement)
