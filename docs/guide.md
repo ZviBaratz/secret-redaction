@@ -34,7 +34,7 @@ held a credential is still a JSON string. A second pass over redacted text chang
 | `saml-request` | the value of `SAMLRequest=`, 20 or more characters | the key |
 | `vpn-auth-challenge` | what follows `CRV1:`, the AWS Client VPN re-authentication challenge | `CRV1:` |
 | `bearer` | 20 or more characters after `Bearer` | `Bearer` |
-| `private-key` | a PEM private key's body | the BEGIN and END lines |
+| `private-key` | the body of a PEM private key or an armored PGP one | the BEGIN and END lines |
 | `url-password` | the password in `scheme://user:password@host`, for any scheme | everything else |
 
 - **A length floor keeps prose out.** `ntn_short`, a bare `SAMLRequest=` and "the bearer of bad
@@ -72,7 +72,7 @@ redact-secrets --rules | --version | --help
 
 It reads standard input and writes it to standard output:
 
-- **It substitutes, and drops one thing:** the body lines of a private key. Text with no
+- **It substitutes, and drops one thing:** the lines of a private key under its header. Text with no
   credential in it comes out byte for byte, bytes that are not UTF-8 included. A last line with
   no newline gets none.
 - **It streams.** Each run of whole lines is redacted, written and flushed as it arrives, so a
@@ -126,7 +126,9 @@ Three more things it does:
   base64 below it are dropped, and the END line is kept. A line number in front of each line,
   as `cat -n` prints, does not hide the key. A key in the old encrypted PEM format loses its
   `Proc-Type` and `DEK-Info` lines and its body too: it is encrypted under a passphrase, and a
-  weak passphrase can be searched for.
+  weak passphrase can be searched for. An armored PGP key, as `gpg --armor
+  --export-secret-keys` writes it, loses its `Version:` and `Comment:` lines, the blank line
+  above its body, and the checksum line under it.
 
   ```
   -----BEGIN … PRIVATE KEY-----<REDACTED:private-key>
@@ -148,15 +150,21 @@ Pinned by rows in its state table where a row can pin it:
 - a value under 8 characters after a key in lower case;
 - an AWS secret key that does not follow its name;
 - a private key whose lines carry anything but a line number or indentation in front of them;
-- an armored PGP private key block, as `gpg --armor --export-secret-keys` writes it: its header
-  is not a PEM key's.
+- an armored PGP private key with a header line of another name than `Version:`, `Comment:`,
+  `MessageID:`, `Hash:` and `Charset:`, spelled so (`Key-ID:`, or `version:` in lower case), or
+  with a second blank line above its body: the whole key passes;
+- a key under PGP 2's header, which says `SECRET KEY BLOCK` where later ones say
+  `PRIVATE KEY BLOCK`.
 
 It also errs the other way, on purpose:
 
 - **A name in capitals is redacted whatever its value**, so `TOKENIZERS_PARALLELISM=false`
   comes out redacted.
 - **A line that quotes a key's header is cut after the header**, and a line of one word right
-  under a bare header is dropped as if it were the key's.
+  under a bare header is dropped as if it were the key's. Under a PGP key's bare header every
+  line that opens with `Version:`, `Comment:`, `MessageID:`, `Hash:` or `Charset:` is dropped,
+  however many there are and whether or not a key follows, then a blank line, and a line of one
+  word under that.
 - **A value runs to the next whitespace.** Read over a transcript's JSON line, that is past the
   end of the string the value sits in, and the record's closing quote goes with it. A
   transcript belongs to the scrub, never to the filter.
@@ -241,9 +249,17 @@ file's change time, because a checkpoint keeps the modification time of the file
   the last, which is shorter and may end in `=`. So the cut-off form takes a first line of at
   least 40 such characters, every line of 40 or more in a row after it, then at most one
   shorter line. A header quoted in prose has words under it, or a short word.
+- **An armored PGP private key** has a blank line between its header and its body, and may have
+  `Version:`, `Comment:`, `MessageID:`, `Hash:` or `Charset:` lines above that blank line: the
+  five names RFC 4880 lists, of which RFC 9580 keeps all but `MessageID`. They are read, up to
+  16 of them, and kept: the marker stands where the body did. The checksum line under the body
+  goes with it. A PGP public key and a signature are left alone.
 - **A key's lines are read up to 256**, in every form at rest: each line read costs the regex
-  engine memory. A 16384-bit RSA key is about 200 lines of 64. The escaped tabs that indent a
-  line in a transcript are not bounded, and cost memory for their length (see the costs below).
+  engine memory. A 16384-bit RSA key is about 200 lines of 64. An armored PGP key is longer, as
+  it holds every subkey, user id and signature: with one user id and no one else's signature,
+  GnuPG 2.4.8 writes an RSA-4096 key with three subkeys in 213 lines, with four in 262 and with
+  five in 324. The escaped tabs that indent a line in a transcript are not bounded, and cost
+  memory for their length (see the costs below).
 - **A marker right after a key's header is read as part of the key**: in a transcript right
   after the header; in a plain text file under the header, alone on its line or with the rest of
   a key's line after it, up to the key's END line. A key that 0.1.3 or earlier replaced only up
@@ -271,7 +287,8 @@ Knowingly accepted:
 
 - a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
   replaced. Exempting values that start with `/` would exempt base64 secrets too;
-- one word alone on the line under a private key's header is taken for the key's body, and
+- one word alone on the line under a private key's header (in a transcript, also under the blank
+  line after a PGP key's) is taken for the key's body, and
   in a plain text file so is one under the full lines of a key cut off before its END line: a
   word, a path, a number, a setting with no value (`MODE=`), or a heredoc's `EOF` when the key's
   last line is a full one. A line of 40 or more base64 characters there is read as one more full
@@ -286,9 +303,10 @@ Knowingly accepted:
   before 0.1.4, and now also one that ends in blanks. A line number alone, as on a numbered
   listing's empty line, is not read as a word there;
 - a token of 40 or more base64 characters alone on the line under a header (a hex digest, a
-  long identifier) is taken for a cut-off key's first line, with every such line in a row after
-  it and one token under them: a list of 40-character git hashes under a header goes. In a
-  documentation example whose body has a line of `...` the lines above it are taken;
+  long identifier), or in a plain text file under the blank line after a PGP key's, is taken
+  for a cut-off key's first line, with every such line in a row after it and one token under
+  them: a list of 40-character git hashes under a header goes. In a documentation example whose
+  body has a line of `...` the lines above it are taken;
 - the password in an address of any scheme is replaced, a documentation example's too
   (`postgres://admin:…@host/db`). A database's address is the one credential an environment
   holds that no name rule reaches;
@@ -336,7 +354,9 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   lines or fewer and its END line follows, so a key of more than 512 lines, or one with no END
   line, keeps the lines past its 256th. A key of more than 256 lines whose first line is under
   40 characters (as when every line is) stays whole: the whole form stops before its END line,
-  and the cut-off form needs a first line of 40 or more.
+  and the cut-off form needs a first line of 40 or more. In an armored PGP key the lines past
+  the 256th are its last subkeys: of an RSA-4096 key with five subkeys 68 lines stay, a whole
+  secret subkey in them, until the scrub next reads the file.
 - **The lines of a private key written to a plain text file after a run took its first
   lines**, until its END line is written: a key cut off for good keeps them. The next run after
   the file changes takes them once the END line follows them, when there are 256 or fewer, and
@@ -348,8 +368,17 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   Each escaped tab costs the regex engine memory, so the run of them at a line's end is
   bounded, and a longer run ends the key at that line: at the header's line or the key's first,
   the whole key stays.
-- **An armored PGP private key block**, as `gpg --armor --export-secret-keys` writes it. Its
-  header is not a PEM key's, so no form reads it.
+- **The checksum line of an armored PGP private key cut off before its END line in a plain text
+  file** (`=` and four characters). It is 24 bits computed from the key, and no part of it.
+- **An armored PGP private key with anything else above its body than the header lines and the
+  one blank line described above.** The whole key stays, though GnuPG still reads the first
+  three of these:
+  - a header line of another name (`Key-ID:`), or a name in lower case (`version:`);
+  - header lines with no blank line under them;
+  - a second blank line;
+  - more than 16 header lines, or, in a transcript, a header line with more than 64 escapes.
+- **A private key under PGP 2's header**, `SECRET KEY BLOCK` where later ones say `PRIVATE KEY
+  BLOCK`. GnuPG still reads it; nothing since PGP 2 is known to write it.
 - **A private key whose lines end in a bare `\r`** (classic Mac line ends), in either kind of
   file: no form reads a `\r` alone as a line break, so the key stays whole. The filter takes it.
 - **A private key in the old encrypted PEM format** (`Proc-Type` and `DEK-Info` headers). Its
@@ -545,8 +574,8 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (177 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (351 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (195 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (397 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

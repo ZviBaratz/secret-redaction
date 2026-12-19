@@ -183,25 +183,46 @@ def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
     return required_units + plain_char + b"*(?:" + escape + plain_char + b"*)*"
 
 
-PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY-----"
+# A PEM key's first and last line, or an armored PGP private key's, which end in
+# one word more. A PGP public key's and a signature's hold no `PRIVATE KEY`.
+PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+# WHAT STANDS ABOVE A PGP KEY'S BODY: armor headers (`Version: ...`), or none,
+# then a blank line (RFC 9580, section 6.2). Only a PGP key has them: under a
+# PEM key's header a blank line ends the key. Each form below reads them right
+# after PRIVATE_KEY_BEGIN, so a look behind says which of the two it matched.
+# The names read are the five RFC 4880 lists (section 6.2); RFC 9580 lists the
+# same without MessageID. Under a line of another name the key is not found.
+#
+# At rest they are kept, and the marker follows them. Each is read in one way
+# only: a header's text runs to its line end and takes the blanks there, and
+# the blank line's own blanks are left to the lead of the body's first line.
+# Read two ways, a header under which no key stands would cost the square of
+# its length, and several such lines a power of it.
+PGP_KEY_HEADER_END = rb"PRIVATE KEY BLOCK-----"
+_AFTER_A_PGP_HEADER = rb"(?<=" + PGP_KEY_HEADER_END + rb")"
+PGP_ARMOR_HEADER_NAME = rb"(?:Version|Comment|MessageID|Hash|Charset):"
+# Each header line read keeps state in the regex engine, so their count is bounded.
+PGP_ARMOR_HEADERS_MAX = 16
 _BASE64_RUN = rb"[A-Za-z0-9+/=]+"
 # A KEY'S LINES ARE READ UP TO KEY_LINES_MAX, in every form at rest. Each turn
 # of the repeat that reads a line keeps state, some 300 bytes for each byte of
 # a line two bytes long, and a transcript record is not bounded by a block: a
 # header followed by 2 MiB of such lines would cost some 600 MB. A 16384-bit
-# RSA key is about 200 lines of 64. A key longer than this keeps the lines past
-# it. The whole text form needs the END line right after the last line it
-# reads, so it leaves such a key to the cut-off form, or whole. The transcript
-# form needs no END line: it takes the first lines, and since it reads its own
-# marker after a header, a later read of the file takes up to as many more. In
-# a text file the cut-off form takes the first lines, and the whole form, which
-# reads the marker the cut-off form left, takes the rest at a later read if it
-# is no longer than KEY_LINES_MAX lines and its END line follows; a longer rest
-# stays. The scrub reads a file again when it changes or when a new version
-# runs. In a text file a key of more than KEY_LINES_MAX lines whose first line
-# is shorter than CUT_OFF_KEY_FULL_LINE_CHARS stays whole: the whole form stops
-# before its END line, and the cut-off form needs a full first line.
+# RSA key is about 200 lines of 64. An armored PGP key holds its subkeys too,
+# the last of them at its end: with RSA-4096 keys, four subkeys pass the bound.
+# A key longer than this keeps the lines past it. The whole text form needs
+# the END line right after the last line it reads, so it leaves such a key to
+# the cut-off form, or whole. The transcript form needs no END line: it takes
+# the first lines, and since it reads its own marker after a header, a later
+# read of the file takes up to as many more. In a text file the cut-off form
+# takes the first lines, and the whole form, which reads the marker the cut-off
+# form left, takes the rest at a later read if it is no longer than
+# KEY_LINES_MAX lines and its END line follows; a longer rest stays. The scrub
+# reads a file again when it changes or when a new version runs. In a text file
+# a key of more than KEY_LINES_MAX lines whose first line is shorter than
+# CUT_OFF_KEY_FULL_LINE_CHARS stays whole: the whole form stops before its END
+# line, and the cut-off form needs a full first line.
 KEY_LINES_MAX = 256
 # The arrow some file-reading tools print after a line number, as bytes.
 LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
@@ -259,6 +280,26 @@ _JSON_KEY_LINE = (
 # with no key line after it is left as it is, so the output stays a fixed point.
 # The whole text form reads the marker too: see _TEXT_EARLIER_PRIVATE_KEY_MARKER.
 _EARLIER_PRIVATE_KEY_MARKER = re.escape(marker("private-key"))
+
+# What stands above a PGP key's body, inside a JSON string. An escape in a
+# header's text costs memory, so a text holds a bounded number of them: a quote,
+# a backslash, or a character outside ASCII spelled `\u00e9`.
+JSON_PGP_ARMOR_HEADER_ESCAPES_MAX = 64
+_JSON_PGP_ARMOR_HEADER_TEXT = rb'[^"\\\n]*(?:\\[^nr\n][^"\\\n]*){0,%d}' % JSON_PGP_ARMOR_HEADER_ESCAPES_MAX
+_JSON_PGP_ARMOR = (
+    rb"(?:"
+    + _AFTER_A_PGP_HEADER
+    + _JSON_BLANKS
+    + _JSON_NEWLINE
+    + _JSON_LINE_NUMBER
+    + rb"(?:"
+    + _JSON_INDENTATION
+    + PGP_ARMOR_HEADER_NAME
+    + _JSON_PGP_ARMOR_HEADER_TEXT
+    + _JSON_NEWLINE
+    + _JSON_LINE_NUMBER
+    + rb"){0,%d})?" % PGP_ARMOR_HEADERS_MAX
+)
 
 # What may open a URL: a scheme of bounded length, so that a long run of
 # letters costs no more than its length. It is one first character, up to
@@ -352,6 +393,7 @@ SHAPES: tuple[Shape, ...] = (
         at_rest=(
             rb"(?P<before>"
             + PRIVATE_KEY_BEGIN
+            + _JSON_PGP_ARMOR
             + rb")"
             + rb"(?:"
             + _EARLIER_PRIVATE_KEY_MARKER
@@ -422,10 +464,24 @@ SHAPES: tuple[Shape, ...] = (
 LINE_NUMBER = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb")"
 KEY_LINE_LEAD = rb"[ \t]*(?:" + LINE_NUMBER + rb"[ \t]*)?"
 _TEXT_KEY_LINE_BREAK = rb"[ \t]*\r?\n" + KEY_LINE_LEAD
+# What stands above a PGP key's body, across real lines.
+_TEXT_LINE_NUMBER = rb"(?:[ \t]*" + LINE_NUMBER + rb")?"
+_TEXT_PGP_ARMOR = (
+    rb"(?:"
+    + _AFTER_A_PGP_HEADER
+    + rb"[ \t]*\r?\n"
+    + _TEXT_LINE_NUMBER
+    + rb"(?:[ \t]*"
+    + PGP_ARMOR_HEADER_NAME
+    + rb"[^\r\n]*\r?\n"
+    + _TEXT_LINE_NUMBER
+    + rb"){0,%d})?" % PGP_ARMOR_HEADERS_MAX
+)
 _TEXT_EARLIER_PRIVATE_KEY_MARKER = rb"(?:" + _EARLIER_PRIVATE_KEY_MARKER + rb"(?:" + _TEXT_KEY_LINE_BREAK + rb")?)?"
 TEXT_PRIVATE_KEY_PATTERN = (
     rb"(?P<before>"
     + PRIVATE_KEY_BEGIN
+    + _TEXT_PGP_ARMOR
     + _TEXT_KEY_LINE_BREAK
     + rb")"
     + _TEXT_EARLIER_PRIVATE_KEY_MARKER
@@ -479,6 +535,7 @@ _CUT_OFF_KEY_LAST_LINE = rb"(?!" + _LINE_NUMBER_OR_ITS_DIGITS_AT_THE_END + rb")[
 TEXT_CUT_OFF_PRIVATE_KEY_PATTERN = (
     rb"(?P<before>"
     + PRIVATE_KEY_BEGIN
+    + _TEXT_PGP_ARMOR
     + _TEXT_KEY_LINE_BREAK
     + rb")"
     + _CUT_OFF_KEY_FULL_LINE

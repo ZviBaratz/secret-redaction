@@ -46,8 +46,8 @@ Both tools read one table of shapes and names (`src/secret_redaction/rules.py`).
 is recognised in two ways, because either alone leaks:
 
 - **By shape**, wherever it stands: GitHub, Anthropic, Slack, GitLab, Notion and Linear tokens,
-  AWS key ids, a `Bearer` value, a private key, a password in a URL, an AWS secret key after
-  its name, a SAML request, and the AWS Client VPN challenge.
+  AWS key ids, a `Bearer` value, a private key (PEM or armored PGP), a password in a
+  URL, an AWS secret key after its name, a SAML request, and the AWS Client VPN challenge.
 - **By name**, for the credentials no shape describes: the value assigned to a name in capitals
   that holds `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY` or `CREDENTIAL`, or ends in
   `PAT`. Thirty-two hex characters are a secret after `MESSAGING_TOKEN=` and a checksum

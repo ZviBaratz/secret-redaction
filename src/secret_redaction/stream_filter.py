@@ -330,6 +330,10 @@ _KEY_BODY_LINE = re.compile(rules.KEY_LINE_LEAD + rb"[A-Za-z0-9+/=]+" + _LINE_EN
 _KEY_ENCRYPTION_HEADER_LINE = re.compile(
     rules.KEY_LINE_LEAD + rb"(?:Proc-Type|DEK-Info):[ \t]*[A-Za-z0-9,-]+" + _LINE_END
 )
+# A PGP key's header with nothing after it on its line. Armor header lines
+# (`Version: ...`), or none, and a blank line stand between it and the body.
+_PGP_KEY_HEADER_ENDS_LINE = re.compile(rules.PGP_KEY_HEADER_END + rb"[ \t\r]*$", re.MULTILINE)
+_PGP_ARMOR_HEADER_LINE = re.compile(rules.KEY_LINE_LEAD + rules.PGP_ARMOR_HEADER_NAME + rb"[^\n]*\n?")
 # A blank line: a line number or none, and nothing but blanks. Its blanks are
 # the line end's one run, so it takes the number without the lead around it.
 _BLANK_LINE = re.compile(rb"(?:[ \t]*" + rules.LINE_NUMBER + rb")?" + _LINE_END)
@@ -345,7 +349,8 @@ class StreamRedactor:
     one word right under a bare header is taken for a key's line too. A key in
     the old encrypted PEM format loses its two header lines and the blank line
     under them as well: its body is encrypted under a passphrase that can be
-    searched for, so it goes like any other.
+    searched for, so it goes like any other. A PGP key loses its armor header
+    lines, if it has any, and the one blank line above its body.
 
     Parameters
     ----------
@@ -359,6 +364,7 @@ class StreamRedactor:
         self._key_rules: tuple[KeyRule, ...] = () if shapes_only else _key_rules()
         self._is_inside_private_key = False
         self._is_under_an_encryption_header = False
+        self._is_above_a_pgp_key_body = False
 
     def redact(self, lines: bytes) -> bytes:
         """Redact a run of whole lines.
@@ -396,14 +402,24 @@ class StreamRedactor:
             return b""
         self._is_under_an_encryption_header = False
         self._is_inside_private_key = _KEY_HEADER_ENDS_LINE.search(line) is not None
+        self._is_above_a_pgp_key_body = (
+            self._is_inside_private_key and _PGP_KEY_HEADER_ENDS_LINE.search(line) is not None
+        )
         return self._apply_rules(line)
 
     def _is_a_line_of_the_key(self, line: bytes) -> bool:
         """Tell whether a line under a key's header belongs to the key, noting an encryption header.
 
-        A blank line belongs to it only right under an encryption header:
-        under a bare header it ends the key.
+        A blank line belongs to it only right under an encryption header, or
+        as the one line between a PGP key's headers and its body: under a
+        bare PEM header it ends the key.
         """
+        if self._is_above_a_pgp_key_body:
+            if _PGP_ARMOR_HEADER_LINE.fullmatch(line):
+                return True
+            self._is_above_a_pgp_key_body = False
+            if _BLANK_LINE.fullmatch(line):
+                return True
         was_under_an_encryption_header = self._is_under_an_encryption_header
         self._is_under_an_encryption_header = _KEY_ENCRYPTION_HEADER_LINE.fullmatch(line) is not None
         if self._is_under_an_encryption_header or _KEY_BODY_LINE.fullmatch(line):
