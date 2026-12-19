@@ -15,6 +15,29 @@ All notable changes to this project are documented here. The format follows
   The filter drops those lines with the body; the scrub keeps them and replaces the body, in a
   transcript and in a plain text file, whole or cut off before its END line. A PGP public key and
   a signature stay as they are, and under a PEM key's header a blank line still ends the key.
+- **The scrub left the lines of a private key past its 256th on disk, said "rewritten", and
+  recorded the file as read clean.** 0.1.4 bounded the lines a key's forms read, for the memory
+  each line costs the regex engine, and sized the bound for a PEM key. An armored PGP key, read
+  since the change above, holds every subkey, user id and signature, its secret subkeys last: an
+  RSA-4096 key with five subkeys is 324 lines as GnuPG 2.4.8 writes it, and kept its last 68, a
+  whole secret subkey in them, in a transcript, a paste and a checkpoint alike. No later run read
+  the file until it changed. A form now reads a key 256 lines at a step, each step a match of its
+  own whose memory is let go before the next, and goes on until the key ends: a key is taken
+  whole in one run, in the memory of one step, as far as its block holds it. A transcript's record
+  is read whole. A plain text file is read in blocks of about 1 MiB, as before, so there a key of
+  more than some 16,000 lines of 64 still keeps the lines past its block's end, and its file is
+  recorded as read clean (the guide lists it with what the scrub misses). Up to there, what 0.1.4
+  listed for a long key no longer stays: a plain text key of more than 512 lines, one of more than
+  256 whose lines are under 40 characters and whose END line follows, and what the next read used
+  to take 256 lines at a time. A key of which 0.1.4 took the first 256 lines keeps its marker and
+  loses the rest at this version's first run, which reads every file again: always in a
+  transcript, and in a plain text file only when its END line follows them, as a key cut off
+  before its END line is not read from its marker on. What a key of 256 lines or fewer loses is
+  unchanged:
+  60,000 generated texts of up to 256 lines give the same output and counts as before in each of
+  the scrub's three ways of reading a file. Those, and 2,500 more whose keys are one to three steps
+  long, give what the forms give as one pattern each with the bound lifted, on Python 3.10 and
+  3.14.
 
 ## 0.1.4 - 2026-12-05
 

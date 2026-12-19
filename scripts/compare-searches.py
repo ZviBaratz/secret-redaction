@@ -4,7 +4,9 @@
 THE PLAIN SEARCH IS THE DEFINITION of what the scrub replaces: every rule's
 pattern, substituted over the whole of every block by the regex engine itself.
 The scrub tries its costly rules only where a fixed string says a match could
-be, which is several times quicker and must give the same answer. This scrubs
+be, which is several times quicker and must give the same answer. A form of
+private-key is read in steps by both searches (key_steps): what the steps read
+is not what this compares. This scrubs
 each block both ways, in memory, and says whether the two gave the same bytes
 and the same counts, and what each cost.
 
@@ -53,7 +55,7 @@ from collections.abc import Callable
 SOURCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "src")
 sys.path.insert(0, SOURCE_DIR)
 
-from secret_redaction import at_rest, roots, rules  # noqa: E402  (the path comes first)
+from secret_redaction import at_rest, key_steps, roots, rules  # noqa: E402  (the path comes first)
 
 PROGRAM = "compare-searches"
 
@@ -90,6 +92,8 @@ class Comparison:
 def plain_scrub(block: bytes, mode: at_rest.FileMode) -> ScrubOutput:
     """Scrub a block by the definition: each rule's pattern, substituted over the whole block.
 
+    A form of private-key is read in steps, here as in the scrub.
+
     Parameters
     ----------
     block : bytes
@@ -104,7 +108,10 @@ def plain_scrub(block: bytes, mode: at_rest.FileMode) -> ScrubOutput:
     """
     counts: collections.Counter[str] = collections.Counter()
     for rule in mode.shapes:
-        block, replaced = rule.pattern.subn(rule.replacement, block)
+        if rule.key_steps is not None:
+            block, replaced = key_steps.substitute(block, rule)
+        else:
+            block, replaced = rule.pattern.subn(rule.replacement, block)
         if replaced:
             counts[rule.label] += replaced
     for name_rule in mode.name_rules:
