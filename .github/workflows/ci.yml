@@ -154,4 +154,4 @@ jobs:
       - name: Check that the installed scrub runs
         run: |
           scrub-transcript-secrets --version
-          test "$(scrub-transcript-secrets --rules | wc -l)" -eq 16
+          test "$(scrub-transcript-secrets --rules | wc -l)" -eq 22
