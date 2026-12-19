@@ -233,8 +233,26 @@ def run_of_units(plain_char: bytes, escape: bytes, at_least: int = 0) -> bytes:
 
 # A PEM key's first and last line, or an armored PGP private key's, which end in
 # one word more. A PGP public key's and a signature's hold no `PRIVATE KEY`.
-PRIVATE_KEY_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
-PRIVATE_KEY_END = rb"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+#
+# WHAT THE LABEL SAYS OF THE KEY'S TYPE, in front of `PRIVATE KEY`: nothing, or
+# capitals, digits and spaces (`RSA`, `ED25519`, `NEBULA ECDSA P256`), and single
+# hyphens between them (`ML-DSA-65`). No two hyphens in a row: a type that could
+# read the five that open the next header would be read again from every header
+# of a line of them, the square of its length. Each hyphen keeps state in the
+# regex engine, so their count is bounded.
+KEY_TYPE_HYPHENS_MAX = 8
+_KEY_TYPE = rb"[A-Z0-9 ]*(?:-[A-Z0-9 ]+){0,%d}" % KEY_TYPE_HYPHENS_MAX
+PRIVATE_KEY_BEGIN = rb"-----BEGIN " + _KEY_TYPE + rb"PRIVATE KEY(?: BLOCK)?-----"
+PRIVATE_KEY_END = rb"-----END " + _KEY_TYPE + rb"PRIVATE KEY(?: BLOCK)?-----"
+# A KEY QUOTED IN A REPLY has `> ` in front of every line, its blank line among
+# them, once for each reply it was quoted in (`> > `, `>> `). So what may stand
+# in front of a key's line, and make up its blank line, is blanks and quote
+# marks, in any order: one class, so that a lead still reads one way. A mark is
+# no character of base64, so a line of a key's body is never taken for a lead.
+# Another prefix (`# `, `// `) is not read.
+QUOTE_MARK = rb">"
+LEAD_CHARS = rb" \t" + QUOTE_MARK
+LEAD_CHAR = rb"[" + LEAD_CHARS + rb"]"
 # WHAT STANDS ABOVE A PGP KEY'S BODY: armor headers (`Version: ...`), or none,
 # then a blank line (RFC 9580, section 6.2). Only a PGP key has them: under a
 # PEM key's header a blank line ends the key. Each form below reads them right
@@ -289,9 +307,10 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # cut off after a line of base64 would be replaced as the last line of its
 # block and left anywhere else.
 #
-# The indentation after a line number is spaces and escaped tabs, read as a
-# run of units (run_of_units): a space costs no memory, and an escaped tab,
-# an escape, about 76 bytes for each byte of a run of them.
+# The indentation after a line number is spaces, the marks of a quote
+# (LEAD_CHAR) and escaped tabs, read as a run of units (run_of_units): a space
+# or a mark costs no memory, and an escaped tab, an escape, about 76 bytes for
+# each byte of a run of them.
 #
 # A LINE MAY END IN BLANKS, spaces and escaped tabs, before its line end: a
 # key pasted from an editor, or a YAML block. Each line's blanks are read in
@@ -308,8 +327,9 @@ LINE_NUMBER_ARROW = "\N{RIGHTWARDS ARROW}".encode()
 # in more escaped tabs than that is not read as a key's.
 JSON_LINE_END_TABS_MAX = 8
 _JSON_NEWLINE = rb"(?:\\r)?\\n"
-_JSON_LINE_NUMBER = rb"(?:[ ]*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
-_JSON_INDENTATION = run_of_units(rb"[ ]", rb"\\t")
+_JSON_LEAD_CHAR = rb"[ " + QUOTE_MARK + rb"]"
+_JSON_LINE_NUMBER = rb"(?:" + _JSON_LEAD_CHAR + rb"*[0-9]+(?:\\t|" + LINE_NUMBER_ARROW + rb"|\\u2192))?"
+_JSON_INDENTATION = run_of_units(_JSON_LEAD_CHAR, rb"\\t")
 _JSON_BLANKS = rb"[ ]*(?:\\t[ ]*){0,%d}" % JSON_LINE_END_TABS_MAX
 _JSON_LINE_END = rb"(?:\\[nr\"]|\"|\r?(?m:$))"
 _JSON_LINE_LEAD = _JSON_BLANKS + _JSON_NEWLINE + _JSON_LINE_NUMBER + _JSON_INDENTATION
@@ -336,6 +356,8 @@ _EARLIER_PRIVATE_KEY_MARKER = re.escape(marker("private-key"))
 # a backslash, or a character outside ASCII spelled `\u00e9`.
 JSON_PGP_ARMOR_HEADER_ESCAPES_MAX = 64
 _JSON_PGP_ARMOR_HEADER_TEXT = rb'[^"\\\n]*(?:\\[^nr\n][^"\\\n]*){0,%d}' % JSON_PGP_ARMOR_HEADER_ESCAPES_MAX
+# The marks of a quoted blank line, up to the last one: the blanks after it are the next lead's.
+_JSON_BLANK_LINE_MARKS = rb"(?:" + _JSON_LEAD_CHAR + rb"*" + QUOTE_MARK + rb")?"
 _JSON_PGP_ARMOR = (
     rb"(?:"
     + _AFTER_A_PGP_HEADER
@@ -348,7 +370,9 @@ _JSON_PGP_ARMOR = (
     + _JSON_PGP_ARMOR_HEADER_TEXT
     + _JSON_NEWLINE
     + _JSON_LINE_NUMBER
-    + rb"){0,%d})?" % PGP_ARMOR_HEADERS_MAX
+    + rb"){0,%d}" % PGP_ARMOR_HEADERS_MAX
+    + _JSON_BLANK_LINE_MARKS
+    + rb")?"
 )
 
 # What may open a URL: a scheme of bounded length, so that a long run of
@@ -490,12 +514,12 @@ SHAPES: tuple[Shape, ...] = (
 # one: at rest its body stays, encrypted under its passphrase. The filter
 # drops it.
 #
-# A LEAD READS ONE WAY: indentation, then a line number with the blanks after
-# it, or no number. Written as two runs of blanks with an optional number
-# between them, a lead with no number can be read as many ways as it has
-# blanks and one more, and a key with no END line to stop at made the regex
-# engine try every way for every line: three to the power of a key's lines at
-# two spaces of indentation.
+# A LEAD READS ONE WAY: blanks and the marks of a quote (LEAD_CHAR), then a
+# line number with the same after it, or no number. Written as two runs of
+# blanks with an optional number between them, a lead with no number can be
+# read as many ways as it has blanks and one more, and a key with no END line
+# to stop at made the regex engine try every way for every line: three to the
+# power of a key's lines at two spaces of indentation.
 #
 # The key's lines are read in steps (KEY_LINES_PER_STEP), and the END line is
 # looked for once no further line is one of a key's. A key's line is base64 up
@@ -520,20 +544,26 @@ SHAPES: tuple[Shape, ...] = (
 # stays a fixed point. The cut-off form does not read the marker: under it,
 # each later read would take what follows a key's last line.
 LINE_NUMBER = rb"[0-9]+(?:\t|" + LINE_NUMBER_ARROW + rb")"
-KEY_LINE_LEAD = rb"[ \t]*(?:" + LINE_NUMBER + rb"[ \t]*)?"
+KEY_LINE_LEAD = LEAD_CHAR + rb"*(?:" + LINE_NUMBER + LEAD_CHAR + rb"*)?"
 _TEXT_KEY_LINE_BREAK = rb"[ \t]*\r?\n" + KEY_LINE_LEAD
-# What stands above a PGP key's body, across real lines.
-_TEXT_LINE_NUMBER = rb"(?:[ \t]*" + LINE_NUMBER + rb")?"
+# What stands above a PGP key's body, across real lines. A quoted blank line's
+# marks are read up to the last one: the blanks after it are the line break's.
+_TEXT_LINE_NUMBER = rb"(?:" + LEAD_CHAR + rb"*" + LINE_NUMBER + rb")?"
+_TEXT_BLANK_LINE_MARKS = rb"(?:" + LEAD_CHAR + rb"*" + QUOTE_MARK + rb")?"
 _TEXT_PGP_ARMOR = (
     rb"(?:"
     + _AFTER_A_PGP_HEADER
     + rb"[ \t]*\r?\n"
     + _TEXT_LINE_NUMBER
-    + rb"(?:[ \t]*"
+    + rb"(?:"
+    + LEAD_CHAR
+    + rb"*"
     + PGP_ARMOR_HEADER_NAME
     + rb"[^\r\n]*\r?\n"
     + _TEXT_LINE_NUMBER
-    + rb"){0,%d})?" % PGP_ARMOR_HEADERS_MAX
+    + rb"){0,%d}" % PGP_ARMOR_HEADERS_MAX
+    + _TEXT_BLANK_LINE_MARKS
+    + rb")?"
 )
 _TEXT_EARLIER_PRIVATE_KEY_MARKER = rb"(?:" + _EARLIER_PRIVATE_KEY_MARKER + rb"(?:" + _TEXT_KEY_LINE_BREAK + rb")?)?"
 _TEXT_KEY_LINE = _BASE64_RUN + rb"(?=[ \t]*\r?\n)"

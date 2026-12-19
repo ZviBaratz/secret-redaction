@@ -318,10 +318,11 @@ def _may_hold_a_key(text: bytes) -> bool:
 # A key's header with nothing after it on its line: the key's body follows on
 # the lines below, as in a key file.
 _KEY_HEADER_ENDS_LINE = re.compile(rules.PRIVATE_KEY_BEGIN + rb"[ \t\r]*$", re.MULTILINE)
-# What may stand in front of a key's line is the table's: indentation, and the
-# line number a tool may have printed (rules.KEY_LINE_LEAD, which reads one
-# way). Each line below is matched whole, so two runs of blanks side by side
-# in one of these would cost the square of a line of blanks.
+# What may stand in front of a key's line is the table's: indentation, the
+# marks of a quote, and the line number a tool may have printed
+# (rules.KEY_LINE_LEAD, which reads one way). Each line below is matched whole,
+# so two runs of blanks side by side in one of these would cost the square of a
+# line of blanks.
 _LINE_END = rb"[ \t\r]*\n?"
 # One line of a key's body: base64 and nothing else.
 _KEY_BODY_LINE = re.compile(rules.KEY_LINE_LEAD + rb"[A-Za-z0-9+/=]+" + _LINE_END)
@@ -334,9 +335,11 @@ _KEY_ENCRYPTION_HEADER_LINE = re.compile(
 # (`Version: ...`), or none, and a blank line stand between it and the body.
 _PGP_KEY_HEADER_ENDS_LINE = re.compile(rules.PGP_KEY_HEADER_END + rb"[ \t\r]*$", re.MULTILINE)
 _PGP_ARMOR_HEADER_LINE = re.compile(rules.KEY_LINE_LEAD + rules.PGP_ARMOR_HEADER_NAME + rb"[^\n]*\n?")
-# A blank line: a line number or none, and nothing but blanks. Its blanks are
-# the line end's one run, so it takes the number without the lead around it.
-_BLANK_LINE = re.compile(rb"(?:[ \t]*" + rules.LINE_NUMBER + rb")?" + _LINE_END)
+# A blank line: a line number or none, and nothing but blanks and the marks of a
+# quote. These are one run up to the line's end, so it takes the number without
+# the lead around it.
+_BLANK_LINE_END = rb"[\r" + rules.LEAD_CHARS + rb"]*\n?"
+_BLANK_LINE = re.compile(rb"(?:" + rules.LEAD_CHAR + rb"*" + rules.LINE_NUMBER + rb")?" + _BLANK_LINE_END)
 
 
 class StreamRedactor:

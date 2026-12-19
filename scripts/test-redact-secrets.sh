@@ -37,7 +37,7 @@ PY="$(command -v python3)" || fatal "python3 is required to run this suite"
 
 # The two numbers this suite asserts about itself. `grep -c ✗` counts row NAMES,
 # not outcomes; only the total at the end catches a check that stopped running.
-EXPECTED_ROWS=196
+EXPECTED_ROWS=219
 EXPECTED_RULES=16
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -470,6 +470,36 @@ check "a blank line under a bare header ends the key: the word after it is kept"
       "$(printf '%s\n\nkeptword\n' "$RSA_KEY_HEADER" | "$REDACT")" \
       "$(printf '%s<REDACTED:private-key>\n\nkeptword' "$RSA_KEY_HEADER")"
 
+# A label holds what names the key's type: capitals and spaces, and in some types digits and
+# hyphens too. A label read as capitals and spaces only lets the header of such a key through
+# with no marker, and every line of its body with it.
+PRIVATE_WORD="PRIV""ATE"
+for key_type in ED25519 "NEBULA ECDSA P256" ML-DSA-65; do
+    TYPED_KEY_HEADER="-----BEGIN $key_type $PRIVATE_WORD KEY-----"
+    TYPED_KEY_FOOTER="-----END $key_type $PRIVATE_WORD KEY-----"
+    check "a private key whose label is '$key_type' loses its body" \
+          "$(printf 'before\n%s\n%s\n%s\n%s\nafter\n' "$TYPED_KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$TYPED_KEY_FOOTER" | "$REDACT")" \
+          "$(printf 'before\n%s<REDACTED:private-key>\n%s\nafter' "$TYPED_KEY_HEADER" "$TYPED_KEY_FOOTER")"
+done
+# A hyphen in a label costs the regex engine memory, so their count is bounded
+# (rules.KEY_TYPE_HYPHENS_MAX). A label past the bound, or with a character no label holds, is no key's.
+KEY_TYPE_HYPHENS_MAX=8
+TYPE_AT_THE_HYPHENS_BOUND="A$(printf -- '-B%.0s' $(seq "$KEY_TYPE_HYPHENS_MAX"))"
+body_lines_under_label() {
+    printf '%s\n%s\n' "-----BEGIN $1 $PRIVATE_WORD KEY-----" "$KEY_BODY_LINE" | "$REDACT" | grep -c "$KEY_BODY_LINE"
+}
+check "a label of $KEY_TYPE_HYPHENS_MAX hyphens is read, and one of $((KEY_TYPE_HYPHENS_MAX + 1)) is not, as documented" \
+      "$(body_lines_under_label "$TYPE_AT_THE_HYPHENS_BOUND"):$(body_lines_under_label "$TYPE_AT_THE_HYPHENS_BOUND-B")" "0:1"
+check "a label in lower case, or with a dot or an underscore, is not read, as documented" \
+      "$(body_lines_under_label ed25519):$(body_lines_under_label X9.42):$(body_lines_under_label MY_KEY)" "1:1:1"
+# What is armored the same way and is no secret stays byte for byte, a label with a digit among them.
+for public_label in "PUBLIC KEY" "ED25519 PUBLIC KEY" CERTIFICATE "X509 CRL"; do
+    PUBLIC_BLOCK="$(printf -- '-----BEGIN %s-----\n%s\n%s\n-----END %s-----' "$public_label" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$public_label")"
+    check "a block labelled '$public_label' is left as it is" "$(red "$PUBLIC_BLOCK")" "$PUBLIC_BLOCK"
+done
+KEY_PROSE="BEGIN ED25519 $PRIVATE_WORD KEY is what its first line says, -----BEGIN is how every one opens, and $PRIVATE_WORD KEY----- how it closes"
+check "prose that names a private key's label is left as it is" "$(red "$KEY_PROSE")" "$KEY_PROSE"
+
 # An armored PGP private key, as `gpg --armor --export-secret-keys` writes it.
 # Its header ends in one word more than a PEM key's, a blank line stands between
 # the header and the body, some writers put Version and Comment lines above that
@@ -523,6 +553,34 @@ PGP_PUBLIC_KEY="$(printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\nVersion: GnuP
 PGP_SIGNATURE="$(printf -- '-----BEGIN PGP SIGNATURE-----\n\n%s\n%s\n-----END PGP SIGNATURE-----' "$KEY_BODY_LINE" "$PGP_CHECKSUM_LINE")"
 check "a PGP public key block is left as it is" "$(red "$PGP_PUBLIC_KEY")" "$PGP_PUBLIC_KEY"
 check "a PGP signature is left as it is" "$(red "$PGP_SIGNATURE")" "$PGP_SIGNATURE"
+
+# A key quoted in a reply: `> ` in front of every line, once more for each reply it was quoted in.
+# The marks are kept on the lines that stay. A quoted blank line is its mark alone, or the mark and
+# a space. Without the marks read, only the header's line is cut and the whole body passes.
+quoted() { sed "s/^/$1/"; }
+PGP_KEY_OUTPUT="$(printf 'before\n%s\nVersion: GnuPG v2\n\n%s\n%s\n%s\n%s\nafter' \
+    "$PGP_KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$PGP_CHECKSUM_LINE" "$PGP_KEY_FOOTER")"
+for quote_marks in "> " ">" "> > " ">> "; do
+    check "a PGP private key whose every line is quoted with '$quote_marks' loses its body" \
+          "$(quoted "$quote_marks" <<< "$PGP_KEY_OUTPUT" | "$REDACT")" "$(quoted "$quote_marks" <<< "$SCRUBBED_PGP_KEY")"
+done
+check "…and one whose quoted blank line is the mark alone" \
+      "$(quoted "> " <<< "$PGP_KEY_OUTPUT" | sed 's/^> $/>/' | "$REDACT")" "$(quoted "> " <<< "$SCRUBBED_PGP_KEY")"
+check "…and with a line number in front of every quoted line, or inside the quote" \
+      "$(quoted "> " <<< "$PGP_KEY_OUTPUT" | cat -n | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE" -e Version):$(cat -n <<< "$PGP_KEY_OUTPUT" | quoted "> " | "$REDACT" | grep -c -e "$KEY_BODY_LINE" -e "$KEY_LAST_LINE" -e Version)" "0:0"
+check "a PEM private key whose every line is quoted loses its body" \
+      "$(printf '> %s\n> %s\n> %s\n> %s\n> after\n' "$KEY_HEADER" "$KEY_BODY_LINE" "$KEY_LAST_LINE" "$KEY_FOOTER" | "$REDACT")" \
+      "$(printf '> %s<REDACTED:private-key>\n> %s\n> after' "$KEY_HEADER" "$KEY_FOOTER")"
+check "a quoted PGP private key's header with quoted words under it keeps the words" \
+      "$(printf '> %s\n>\n> and then prose\n> follows it\n' "$PGP_KEY_HEADER" | "$REDACT")" \
+      "$(printf '> %s<REDACTED:private-key>\n> and then prose\n> follows it' "$PGP_KEY_HEADER")"
+QUOTED_WITH_NO_KEY="$(printf 'You wrote:\n%s\n%s' "$(quoted "> " <<< "$PGP_PUBLIC_KEY")" "$(printf 'a private key\n\n%s\nword\n> nested' "$KEY_BODY_LINE" | quoted "> ")")"
+check "a quoted text that holds no private key is left as it is, a quoted public key among it" \
+      "$(red "$QUOTED_WITH_NO_KEY")" "$QUOTED_WITH_NO_KEY"
+for prefix in "# " "\/\/ "; do
+    check "a private key whose every line opens with '${prefix//\\/}' keeps its body, as documented" \
+          "$(quoted "$prefix" <<< "$PGP_KEY_OUTPUT" | "$REDACT" | grep -c "$KEY_BODY_LINE")" "1"
+done
 
 echo
 echo "=== a stream: nothing is held back, nothing is added, nothing is joined ==="
@@ -638,6 +696,24 @@ sys.stdout.write(header + "\nComment: " + BLANKS + "!\n" + BLANKS + "!\n")' "$PG
 timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/blanks-under-a-pgp-header.txt" > "$T/blanks-under-a-pgp-header.out" 2>&1
 check "…and under a PGP key's header, and in its Comment line, with each line of blanks kept" \
       "$?:$(grep -c 'REDACTED:private-key' "$T/blanks-under-a-pgp-header.out"):$(grep -c '^ *!$' "$T/blanks-under-a-pgp-header.out")" "0:2:2"
+
+# A quote's marks are read as blanks are, so a run of them under a header costs its length too.
+"$PY" -c 'import sys
+header = sys.argv[1]
+MARKS = ">" * 500_000 + "> " * 250_000
+sys.stdout.write(header + "\n" + MARKS + "!\n")
+sys.stdout.write(header + "\nComment: x\n" + MARKS + "!\n")' "$PGP_KEY_HEADER" > "$T/marks-under-a-pgp-header.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/marks-under-a-pgp-header.txt" > "$T/marks-under-a-pgp-header.out" 2>&1
+check "a megabyte of quote marks under a PGP key's header, and under its Comment line, is filtered in seconds, each line kept" \
+      "$?:$(grep -c 'REDACTED:private-key' "$T/marks-under-a-pgp-header.out"):$(grep -c '!$' "$T/marks-under-a-pgp-header.out")" "0:2:2"
+# A label may hold a hyphen, and a header opens with five. A label that could run on into the next
+# header would be read again from every one of them, the square of the line.
+"$PY" -c 'import sys
+HEADER_OPENINGS = 100_000
+sys.stdout.write("-----BEGIN " * HEADER_OPENINGS + "\n")' > "$T/header-openings.txt"
+timeout "$RUN_OF_WORDS_TIMEOUT_SECONDS" "$REDACT" < "$T/header-openings.txt" > "$T/header-openings.out" 2>&1
+check "a megabyte of header openings with no label's end is filtered in seconds, and left as it is" \
+      "$?:$(cmp -s "$T/header-openings.txt" "$T/header-openings.out" && echo same || echo differs)" "0:same"
 
 # A whole assignment inside double quotes ("NAME=a value") is read from its
 # opening quote to the next bare one. Inside JSON carried in JSON every quote
