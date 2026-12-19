@@ -40,6 +40,13 @@ held a credential is still a JSON string. A second pass over redacted text chang
 - **A length floor keeps prose out.** `ntn_short`, a bare `SAMLRequest=` and "the bearer of bad
   news" are left as they are.
 - **An AWS secret key has no shape of its own.** It is found after its name, not bare.
+- **A private key is known by its label**, `PRIVATE KEY` or PGP's `PRIVATE KEY BLOCK`, with the
+  key's type in front or nothing: capitals, digits and spaces, and up to eight single hyphens
+  (`RSA`, `ED25519`, `NEBULA ECDSA P256`, `ML-DSA-65`). A `PUBLIC KEY`, a `CERTIFICATE` and a
+  signature are left alone.
+- **A private key quoted in a reply is read as one that is not.** `> ` may open every line, its
+  blank line among them, once for each reply it was quoted in (`> > `, `>> `). The space after a
+  mark may be missing, and a line number may stand on either side of the marks.
 - **`saml-request` and `vpn-auth-challenge` are not bearer credentials.** A SAML request names
   the identity provider, the service provider and the local endpoint, which is what a phishing
   payload is built from. The VPN challenge carries a session identifier. Both appear bare in a
@@ -149,7 +156,10 @@ Pinned by rows in its state table where a row can pin it:
 - a query string's parameter in lower case: `?access_token=…`;
 - a value under 8 characters after a key in lower case;
 - an AWS secret key that does not follow its name;
-- a private key whose lines carry anything but a line number or indentation in front of them;
+- a private key whose lines carry anything but a line number, indentation or the `>` marks of a
+  quote in front of them: `# ` or `// ` in a comment, `| `, `+ ` in a diff;
+- a private key whose label holds anything but capitals, digits, spaces and up to eight single
+  hyphens: a lower-case one, or one with a dot or an underscore;
 - an armored PGP private key with a header line of another name than `Version:`, `Comment:`,
   `MessageID:`, `Hash:` and `Charset:`, spelled so (`Key-ID:`, or `version:` in lower case), or
   with a second blank line above its body: the whole key passes;
@@ -160,11 +170,12 @@ It also errs the other way, on purpose:
 
 - **A name in capitals is redacted whatever its value**, so `TOKENIZERS_PARALLELISM=false`
   comes out redacted.
-- **A line that quotes a key's header is cut after the header**, and a line of one word right
-  under a bare header is dropped as if it were the key's. Under a PGP key's bare header every
-  line that opens with `Version:`, `Comment:`, `MessageID:`, `Hash:` or `Charset:` is dropped,
-  however many there are and whether or not a key follows, then a blank line, and a line of one
-  word under that.
+- **A line that quotes a key's header is cut after the header**, and under a bare header each
+  line of one word, `>` in front of it or not, is dropped as if it were the key's, up to the
+  first line that is anything else: a blank line, two words, a word with a hyphen. Under a PGP
+  key's bare header every line that opens with `Version:`, `Comment:`, `MessageID:`, `Hash:` or
+  `Charset:` is dropped, however many there are and whether or not a key follows, then a blank
+  line, and each line of one word under that.
 - **A value runs to the next whitespace.** Read over a transcript's JSON line, that is past the
   end of the string the value sits in, and the record's closing quote goes with it. A
   transcript belongs to the scrub, never to the filter.
@@ -294,8 +305,8 @@ Knowingly accepted:
 - a path under a credential's name (`GOOGLE_APPLICATION_CREDENTIALS=/home/u/key.json`) is
   replaced. Exempting values that start with `/` would exempt base64 secrets too;
 - one word alone on the line under a private key's header (in a transcript, also under the blank
-  line after a PGP key's) is taken for the key's body, and
-  in a plain text file so is one under the full lines of a key cut off before its END line: a
+  line after a PGP key's), the `>` marks of a quote in front of it or not, is taken for the key's
+  body, and in a plain text file so is one under the full lines of a key cut off before its END line: a
   word, a path, a number, a setting with no value (`MODE=`), or a heredoc's `EOF` when the key's
   last line is a full one. A line of 40 or more base64 characters there is read as one more full
   line, and so is each such line after it, so the token under the last of them goes too. A header
@@ -352,8 +363,11 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   ` [truncated]`) is such a line, and stays too.
 - **The last line of a private key cut off before its END line in a string literal**, when the
   closing quote or backtick follows it on that line. The lines before it are replaced.
-- **A private key whose every line opens with a prefix**, `> ` in a Markdown quote or `# ` in a
-  comment: no form reads it.
+- **A private key whose every line opens with a prefix other than the `>` marks of a quote**, such
+  as `# ` or `// ` in a comment: no form reads it. Nor is a mark read that a transcript's record
+  spells as an escape (`\u003e`).
+- **A private key whose label holds anything but capitals, digits, spaces and up to eight single
+  hyphens**: a lower-case one, or one with a dot or an underscore.
 - **The lines of a private key written to a plain text file after a run took its first
   lines**, until its END line is written: a key cut off for good keeps them. The next run after
   the file changes takes them once the END line follows them, and the END line stays.
@@ -525,8 +539,9 @@ to seconds:
 - a run of 300,000 capitals, in the scrub;
 - a megabyte of one credential word after another: with nothing assigned after it in the scrub,
   and before a value no rule takes in both tools;
-- an indented private key cut off before its END line in the scrub, and a megabyte of blanks
-  under a key's header in both tools;
+- an indented private key cut off before its END line in the scrub, and a megabyte of blanks, or
+  of `>` marks, under a key's header in both tools;
+- a megabyte of `-----BEGIN ` with no label's end, in both tools;
 - a megabyte of assignments inside escaped quotes, on a line that never closes one, in the
   filter.
 
@@ -572,8 +587,8 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (196 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (411 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (219 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (439 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

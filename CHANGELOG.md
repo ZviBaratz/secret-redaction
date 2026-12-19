@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A private key whose label holds a digit or a hyphen passed both tools whole**:
+  `BEGIN ED25519 PRIVATE KEY`, `BEGIN NEBULA ECDSA P256 PRIVATE KEY`, `BEGIN ML-DSA-65 PRIVATE
+  KEY`. The rule read a label of capitals and spaces only. It now reads digits too, and up to
+  eight single hyphens. A label in lower case, or with a dot or an underscore, is still not read,
+  and a public key, a certificate and a signature stay as they are.
+- **A private key quoted in a reply, `> ` in front of every line, kept its body.** The filter cut
+  the header's line and passed every line under it, and the scrub left the key whole. The `>`
+  marks are now read as indentation is, in the filter and in every form of the scrub, for a PGP
+  key and a PEM one: once or nested (`> > `, `>> `), with a line number or without, and as the
+  whole of a PGP key's blank line. The marks stay on the lines that stay. Another prefix (`# `,
+  `// `) is still not read; the guide lists it. As under a header that is not quoted, each line
+  of one word under a quoted header is taken for the key's, up to the first line that is not one.
+
 ## 0.1.5 - 2026-12-19
 
 ### Fixed
