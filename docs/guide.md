@@ -572,7 +572,7 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (195 checks): the filter.
+- `scripts/test-redact-secrets.sh` (196 checks): the filter.
 - `scripts/test-scrub-transcript-secrets.sh` (411 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
