@@ -44,9 +44,13 @@ over the whole block:
  3. Matches are taken from left to right, and the search goes on from the end
     of the last replacement, as `sub` does.
 
-The cost in time is the block's length: a line is read once by each form that
-gets as far as it, and a header whose ending fails is tried again from its
-next byte, where no header stands before the lines already read are past.
+The cost in time is in proportion to the block's length: a line is read once
+by each form that gets as far as it, and a header whose ending fails is tried
+again from its next byte. Before the lines already read are past, a header can
+stand only in the text of a PGP key's armor header lines, at most
+rules.PGP_ARMOR_HEADERS_MAX of them, and it opens the same lines again. So the
+whole text form, the one form whose ending can fail, reads a line at most that
+many times and once more.
 """
 
 from __future__ import annotations

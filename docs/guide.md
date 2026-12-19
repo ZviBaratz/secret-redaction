@@ -254,16 +254,18 @@ file's change time, because a checkpoint keeps the modification time of the file
   five names RFC 4880 lists, of which RFC 9580 keeps all but `MessageID`. They are read, up to
   16 of them, and kept: the marker stands where the body did. The checksum line under the body
   goes with it. A PGP public key and a signature are left alone.
-- **A key's lines are read 256 at a step, and all of them are taken**, in every form at rest.
-  Each line read costs the regex engine memory until its match ends, so a form reads a key in
-  matches of at most 256 lines, one after another until the key ends, and a key of any length
-  costs the memory of one step. A 16384-bit RSA key is about 200 lines of 64: one step. An
-  armored PGP key is longer, as it holds every subkey, user id and signature, and its secret
-  subkeys stand last: with one user id and no one else's signature, GnuPG 2.4.8 writes an
-  RSA-4096 key with three subkeys in 213 lines, with four in 262 and with five in 324. v0.1.4
-  read one step of a key and stopped, so a longer key kept its later lines on disk. The escaped
-  tabs that indent a line in a transcript are not bounded, and cost memory for their length
-  (see the costs below).
+- **A key's lines are read 256 at a step, and all that its block holds are taken**, in every
+  form at rest. Each line read costs the regex engine memory until its match ends, so a form
+  reads a key in matches of at most 256 lines, one after another until the key ends, and a key
+  of any length costs the memory of one step. A transcript's record is read whole. A plain text
+  file is read in blocks of about 1 MiB, so there a key of more than some 16,000 lines of 64
+  keeps the lines past its block's end (see what the scrub misses, below). A 16384-bit RSA key
+  is about 200 lines of 64: one step. An armored PGP key is longer, as it holds every subkey,
+  user id and signature, and its secret subkeys stand last: with one user id and no one else's
+  signature, GnuPG 2.4.8 writes an RSA-4096 key with three subkeys in 213 lines, with four in
+  262 and with five in 324. v0.1.4 read one step of a key and stopped, so a longer key kept its
+  later lines on disk. The escaped tabs that indent a line in a transcript are not bounded, and
+  cost memory for their length (see the costs below).
 - **A marker right after a key's header is read as part of the key**: in a transcript right
   after the header; in a plain text file under the header, alone on its line or with the rest of
   a key's line after it, up to the key's END line. A key that 0.1.3 or earlier replaced only up
@@ -357,7 +359,8 @@ The scrub runs unattended and is the last measure, so this list matters more tha
   the file changes takes them once the END line follows them, and the END line stays.
 - **The lines of a private key past its first MiB in a plain text file.** A file is read in
   blocks of about 1 MiB. A key that would cross a block's end is moved to the start of the
-  next block, but one longer than a block is still cut at that block's end. A key is a few KB.
+  next block, but one longer than a block is still cut at that block's end, and its file is
+  recorded as read clean. A key is a few KB: GnuPG's RSA-4096 key with five subkeys is 21 KB.
 - **A private key in a transcript whose line ends in more than eight escaped tabs** (`\t`).
   Each escaped tab costs the regex engine memory, so the run of them at a line's end is
   bounded, and a longer run ends the key at that line: at the header's line or the key's first,
@@ -546,8 +549,9 @@ bytes, by the quoting and the kind of file (Python 3.10 and 3.14), no more than 
 same on 3.14, less on 3.10. A run of escaped tabs before a key's line in a transcript costs
 about 76 (3.14). In the scrub a private key costs about 700 bytes for each of its lines in a
 transcript and 540 in a text file (3.14). Since 0.1.4 no match reads more than 256 of them, so
-a longer key costs no more: its later lines are read in further matches of that size. A block with something to replace costs the scrub about five times its
-size while it is read, in a dry run as well. Since 0.1.4 a file's last line with no newline is
+a longer key costs no more: its later lines are read in further matches of that size. A block
+with something to replace costs the scrub about five times its size while it is read, in a dry
+run as well. Since 0.1.4 a file's last line with no newline is
 read with the block before it, so a long such line after a line with a credential costs about
 five times its length, where 0.1.3 read it as a block of its own and took two; a credential
 inside such a line costs five in both.
