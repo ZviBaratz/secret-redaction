@@ -33,13 +33,13 @@ held a credential is still a JSON string. A second pass over redacted text chang
 | `linear-key` | `lin_api_` and 30 or more | |
 | `stripe-key` | `sk_live_`, `sk_test_`, `rk_live_` and 16 or more letters and digits | |
 | `openai-key` | `sk-proj-`, `sk-svcacct-` and 32 or more letters, digits, `_` and `-` | |
-| `google-api-key` | `AIza` and 35 letters, digits, `_` and `-`, then none of those | |
-| `npm-token` | `npm_` and 36 letters and digits, then none of those | |
+| `google-api-key` | `AIza` and 35 letters, digits, `_` and `-`, then none of those, nor `+`, `/` or `=` | |
+| `npm-token` | `npm_` and 36 letters and digits, then no letter, digit, `_`, `-`, `+`, `/` or `=` | |
 | `jwt` | three parts of base64url joined by dots, the first two opening `eyJ` and the third of 16 or more | |
 | `saml-request` | the value of `SAMLRequest=`, 20 or more characters | the key |
 | `vpn-auth-challenge` | what follows `CRV1:`, the AWS Client VPN re-authentication challenge | `CRV1:` |
 | `bearer` | 20 or more characters after `Bearer` | `Bearer` |
-| `basic-auth` | the base64 after `Authorization: Basic`, 12 or more characters in groups of four | `Authorization: Basic` |
+| `basic-auth` | the base64 after `Authorization: Basic`, 12 or more characters in groups of four, not counting a last group padded with `=` | `Authorization: Basic` |
 | `private-key` | the body of a PEM private key or an armored PGP one | the BEGIN and END lines |
 | `url-password` | the password in `scheme://user:password@host`, for any scheme | everything else |
 
@@ -50,10 +50,12 @@ held a credential is still a JSON string. A second pass over redacted text chang
   their keys or base64 hold, so a longer identifier, or `AIza` inside a run of base64 such as an
   image in a transcript, is not cut. `npm_config_registry` stops at its `_`.
 - **A Basic value must look like what a client sends**: whole groups of four base64 characters,
-  the last of which may end in `=` padding, at least 12 of them, a capital, a digit, `+` or `/`
-  among them, and no `:` after them. "Authorization: Basic auth", `Basic Authentication`,
-  `Basic <base64>` and `Basic username:password` stay. The header may be in lower case, as
-  HTTP/2 prints it, or be `Proxy-Authorization`.
+  the last of which may end in `=` padding, at least 12 of them not counting a group so padded,
+  a capital, a digit, `+` or `/` among them, and no `:` after them. "Authorization: Basic auth",
+  `Basic Authentication`, `Basic <base64>` and `Basic username:password` stay. The header may be
+  in lower case, as HTTP/2 prints it, or be `Proxy-Authorization`. A header name in quotes, as a
+  map of headers in JSON or Python holds it (`"Authorization": "Basic …"`), and a name or a
+  scheme in capitals (`AUTHORIZATION:`, `BASIC`) are not read: their value passes both tools.
 - **A JWT after `Bearer` is labelled `jwt`.** The rule runs before `bearer`, and `Bearer` stays.
 - **A JWT is read only from the start of its run.** `eyJ` is base64url itself, so a run of it
   tried at every `eyJ` would cost the square of its length. An `eyJ` right after a letter, a
@@ -78,13 +80,14 @@ these out too. Rows in each state table pin each of them, and the last two sente
 no shape reads:
 
 - **A JWT with a signature under 16 characters**, an unsigned one (`alg: none`) among them, and
-  one glued to a letter, a digit, `_` or `-` in front of its `eyJ`.
-- **An HTTP Basic value under 12 characters**, a user and a password of six bytes or fewer
-  together; one with no capital, digit, `+` or `/` in it; and one whose length is not a whole
-  number of groups of four, which no client sends. A user and a password given to `curl -u`
-  have no shape at all.
-- **A Google API key or an npm token with a key's character right after it**, as when it is
-  glued to the next word.
+  one glued to a letter, a digit, `_` or `-` in front of its `eyJ`, as one is after a
+  percent-escape in a URL (`Bearer%20eyJ…`, `token%3DeyJ…`).
+- **An HTTP Basic value under 12 characters, not counting a last group padded with `=`**: a user
+  and a password of seven bytes or fewer together; one with no capital, digit, `+` or `/` in it;
+  and one whose length is not a whole number of groups of four, which no client sends. A user
+  and a password given to `curl -u` have no shape at all.
+- **A Google API key or an npm token with a letter, a digit, `_`, `-`, `+`, `/` or `=` right
+  after it**, as when it is glued to the next word, or followed by `/` in a URL's path.
 - **A Stripe key under another prefix**: `rk_test_`, and the publishable `pk_live_`, which is
   not a secret. An OpenAI key under another prefix than `sk-proj-` and `sk-svcacct-`, such as an
   older `sk-` key, is known only by its name (`OPENAI_API_KEY=`).
@@ -508,8 +511,9 @@ a line's indentation or its `export`.
 A new shape starts with a fixed string too. `basic-auth` opens at `uthorization:` and reads the
 `A` or `a` in front of it with a look behind, and `stripe-key` is two patterns, one for `sk_live_`
 and `sk_test_` and one for `rk_live_`: a pattern that opens with a class of two letters, or with
-two strings to choose from, makes the engine stop at every byte that could open it, and cost
-about ten times as much.
+two strings to choose from, makes the engine stop at every byte that could open it. Over 4 MiB
+of text or of base64, `[Aa]` cost six to eight times as much as the fixed string, and the two
+strings three to five times as much as the two patterns.
 
 `scripts/compare-searches.py` holds the two searches against each other. It scrubs every block
 of the files it is given both ways, in memory, and says whether they gave the same bytes and

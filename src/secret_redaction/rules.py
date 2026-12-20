@@ -443,16 +443,17 @@ _JWT = (
 # kept; a header in lower case, as HTTP/2 prints it, is read too, and so is
 # `Proxy-Authorization`. Prose has the same words, so the value must look like
 # what a client sends: whole groups of four, the last of which may end in `=`
-# padding, at least BASIC_AUTH_MIN_CHARS long, with a capital, a digit, `+` or
-# `/` in it, and nothing after it that base64 or a plain `user:password` holds.
-# A word in lower case, `Authentication`, `<base64>` and `username:password`
-# all stay. A user and a password of six bytes or fewer together pass.
+# padding, at least BASIC_AUTH_MIN_CHARS long not counting a group so padded,
+# with a capital, a digit, `+` or `/` in it, and nothing after it that base64
+# or a plain `user:password` holds. A word in lower case, `Authentication`,
+# `<base64>` and `username:password` all stay. A user and a password of seven
+# bytes or fewer together pass.
 #
 # THE PATTERN OPENS AT `uthorization:`, a fixed string, and a look behind it
 # reads the `A` or `a` in front: a pattern that opened with the class `[Aa]`
-# made the regex engine stop at every `a` of a block, and cost some ten times
-# as much. The letter stays outside the match, so it is kept as the rest of
-# the header's words are.
+# made the regex engine stop at every `a` of a block, and cost six to eight
+# times as much. The letter stays outside the match, so it is kept as the
+# rest of the header's words are.
 BASIC_AUTH_MIN_CHARS = 12
 _BASIC_AUTH_HEADER_TAIL = rb"uthorization:"
 _BASIC_AUTH_VALUE = (
