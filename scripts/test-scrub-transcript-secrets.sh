@@ -106,7 +106,7 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=433
+EXPECTED_ROWS=467
 EXPECTED_RULES=22
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
@@ -333,6 +333,9 @@ KEY_SPELLINGS=(
     "with numbered lines and an escaped arrow|     1\\u2192$PEMHDR\\n     2\\u2192$PEMB64\\n     3\\u2192$PEMFTR"
     "indented|tls:\\n  key: |\\n    $PEMHDR\\n    $PEMB64\\n    $PEMB64\\n    $PEMFTR"
     "with CRLF line ends|$PEMHDR\\r\\n$PEMB64\\r\\n$PEMB64\\r\\n$PEMFTR"
+    "quoted|> $PEMHDR\\n> $PEMB64\\n> $PEMB64\\n> $PEMFTR"
+    "with tabs in front of every line number, and after one|\\t     1\\t$PEMHDR\\n\\t\\t     2\\t$PEMB64\\n  \\t 3\\t\\t$PEMB64\\n\\t     4\\t$PEMFTR"
+    "quoted, with tabs around its marks and line numbers|\\t>      1\\t$PEMHDR\\n\\t\\t> 2\\t$PEMB64\\n> \\t 3\\t\\t$PEMB64\\n\\t>      4\\t$PEMFTR"
 )
 for spelling in "${KEY_SPELLINGS[@]}"; do
     fresh
@@ -404,6 +407,14 @@ PGP_KEY_SPELLINGS=(
     "indented, its blank line of spaces|  $PGPHDR\\n  Version: GnuPG v2\\n  \\n  $PEMB64\\n  $PGPFTR|  $PGPHDR\\n  Version: GnuPG v2\\n<REDACTED:private-key>$PGPFTR"
     "with CRLF line ends|$PGPHDR\\r\\nVersion: GnuPG v2\\r\\n\\r\\n$PEMB64\\r\\n$PGPFTR|$PGPHDR\\r\\nVersion: GnuPG v2\\r\\n<REDACTED:private-key>$PGPFTR"
     "cut off before its END line|$PGPHDR\\n\\n$PEMB64\\n$PEMB64|$PGPHDR\\n<REDACTED:private-key>"
+    "quoted|> $PGPHDR\\n> Version: GnuPG v2\\n> \\n> $PEMB64\\n> $PGPSUM\\n> $PGPFTR\\n> after|> $PGPHDR\\n> Version: GnuPG v2\\n><REDACTED:private-key>$PGPFTR\\n> after"
+    "quoted, its blank line the mark alone|> $PGPHDR\\n>\\n> $PEMB64\\n> $PGPFTR|> $PGPHDR\\n><REDACTED:private-key>$PGPFTR"
+    "quoted twice|> > $PGPHDR\\n> >\\n> > $PEMB64\\n> > $PGPFTR|> > $PGPHDR\\n> ><REDACTED:private-key>$PGPFTR"
+    "quoted, with numbered lines|     1\\t> $PGPHDR\\n     2\\t> \\n     3\\t> $PEMB64\\n     4\\t> $PGPFTR|     1\\t> $PGPHDR\\n     2\\t><REDACTED:private-key>$PGPFTR"
+    "quoted, with line numbers inside the quote|>      1\\t$PGPHDR\\n>      2\\t\\n>      3\\t$PEMB64\\n>      4\\t$PGPFTR|>      1\\t$PGPHDR\\n>      2\\t<REDACTED:private-key>$PGPFTR"
+    "quoted, with a tab in front of every mark|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t> \\n\\t> $PEMB64\\n\\t> $PGPFTR|\\t> $PGPHDR\\n\\t> Version: GnuPG v2\\n\\t><REDACTED:private-key>$PGPFTR"
+    "with a tab in front of every line number|\\t     1\\t$PGPHDR\\n\\t     2\\tVersion: GnuPG v2\\n\\t     3\\t\\n\\t     4\\t$PEMB64\\n\\t     5\\t$PGPFTR|\\t     1\\t$PGPHDR\\n\\t     2\\tVersion: GnuPG v2\\n\\t     3\\t<REDACTED:private-key>$PGPFTR"
+    "quoted, with a tab in front of every mark and a line number after it|\\t>      1\\t$PGPHDR\\n\\t>      2\\t\\n\\t>      3\\t$PEMB64\\n\\t>      4\\t$PGPFTR|\\t>      1\\t$PGPHDR\\n\\t>      2\\t<REDACTED:private-key>$PGPFTR"
 )
 for spelling in "${PGP_KEY_SPELLINGS[@]}"; do
     without_name="${spelling#*|}"
@@ -474,6 +485,11 @@ PGP_NOT_A_SECRET=(
     "a PGP public key block|-----BEGIN PGP PUBLIC KEY BLOCK-----\\nVersion: GnuPG v2\\n\\n$PEMB64\\n$PGPSUM\\n-----END PGP PUBLIC KEY BLOCK-----"
     "a PGP signature|-----BEGIN PGP SIGNATURE-----\\n\\n$PEMB64\\n$PGPSUM\\n-----END PGP SIGNATURE-----"
     "a PGP private key's header with words under its blank line|$PGPHDR\\n\\nand then prose follows it"
+    "a quoted PGP public key block|> -----BEGIN PGP PUBLIC KEY BLOCK-----\\n> \\n> $PEMB64\\n> -----END PGP PUBLIC KEY BLOCK-----"
+    "a quoted private key's header with quoted words under it|> $PGPHDR\\n> \\n> and then prose follows it"
+    "a quoted text that names a private key and holds none|> a private key\\n> \\n> $PEMB64\\n> word"
+    "a public key whose label holds a digit|-----BEGIN ED25519 PUBLIC KEY-----\\n$PEMB64\\n-----END ED25519 PUBLIC KEY-----"
+    "a certificate|-----BEGIN CERTIFICATE-----\\n$PEMB64\\n-----END CERTIFICATE-----"
 )
 for spelling in "${PGP_NOT_A_SECRET[@]}"; do
     fresh
@@ -482,6 +498,20 @@ for spelling in "${PGP_NOT_A_SECRET[@]}"; do
     run --apply >/dev/null
     check "${spelling%%|*} in a transcript is left as it is" \
           "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/pgp-not-a-secret.expected"):$(read_and_replaced)" "same:scanned=1 replacements=0"
+done
+# The label of a key's header may hold digits and hyphens as well as capitals and spaces. Each key
+# loses its body between its two lines, and the next full read changes nothing.
+KEY_TYPES_WITH_DIGITS=(ED25519 "NEBULA ECDSA P256" ML-DSA-65)
+for key_type in "${KEY_TYPES_WITH_DIGITS[@]}"; do
+    fresh
+    line "key:\\n-----BEGIN $key_type $PRIVATE_WORD KEY-----\\n$PEMB64\\n-----END $key_type $PRIVATE_WORD KEY-----\\nafter" > "$ROOT/proj/s.jsonl"
+    line "key:\\n-----BEGIN $key_type $PRIVATE_WORD KEY-----<REDACTED:private-key>-----END $key_type $PRIVATE_WORD KEY-----\\nafter" > "$T/key-type.expected"
+    run --apply >/dev/null
+    first_read="$(same_or_differs "$ROOT/proj/s.jsonl" "$T/key-type.expected")"
+    forget_record
+    run --apply >/dev/null
+    check "a private key in a transcript whose label is '$key_type' loses its body, and the next full read changes nothing" \
+          "$first_read:$(same_or_differs "$ROOT/proj/s.jsonl" "$T/key-type.expected"):$(read_and_replaced)" "same:same:scanned=1 replacements=0"
 done
 # A key an earlier version partly replaced: v0.1.3 stopped at the first line that ended in a
 # blank, and left the lines from there on behind its marker. The marker right after the header is
@@ -504,6 +534,12 @@ cp "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected"
 run --apply >/dev/null
 check "a numbered listing in a transcript, an empty line under a header with no key, is left alone" \
       "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/numbered-listing.expected")" "same"
+fresh
+line "\\t     1\\tTEMPLATE:\\n\\t     2\\t$PEMHDR\\n\\t     3\\t\\n\\t     4\\tfoo\\n\\t     5\\tbar = 1" > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/tab-led-numbered-listing.expected"
+run --apply >/dev/null
+check "...and so is one with a tab in front of every line number" \
+      "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/tab-led-numbered-listing.expected")" "same"
 
 # What follows a header's line must look like a key's line to be taken for one:
 # base64 to the end of the line. Words after a quoted header stay.
@@ -2123,6 +2159,38 @@ timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
 check "...and a megabyte of blanks under a PGP key's header and in its Comment lines, in both kinds of file" \
       "$?:$(read_and_replaced)" "0:scanned=2 replacements=0"
 
+# The marks of a quote are read as blanks are, and a label may hold a hyphen, which a header opens
+# with five of: a megabyte of marks under a header, and of header openings, cost their length too.
+fresh_text
+"$PY" -c 'import sys
+header, text_path, transcript_path = sys.argv[1:]
+MARKS = ">" * 500_000 + "> " * 250_000
+LINES = [header, MARKS + "!", header, "Comment: x", MARKS + "!", "-----BEGIN " * 100_000]
+ESCAPED_NEWLINE = chr(92) + "n"
+with open(text_path, "w") as text, open(transcript_path, "w") as transcript:
+    text.write("\n".join(LINES) + "\n")
+    transcript.write("{\"content\":\"%s\"}\n" % ESCAPED_NEWLINE.join(LINES))' "$PGPHDR" "$TX/marks.txt" "$TX/marks.jsonl"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "...and a megabyte of quote marks under a PGP key's header, and of header openings, in both kinds of file" \
+      "$?:$(read_and_replaced)" "0:scanned=2 replacements=0"
+
+# A line number may have escaped tabs in front of it and one after it. A megabyte of them under a
+# header, with no number, with digits after them, and with a digit between each two, is read one way.
+fresh_text
+"$PY" -c 'import sys
+pem_header, pgp_header = sys.argv[1:]
+ESCAPED_TAB, ESCAPED_NEWLINE = chr(92) + "t", chr(92) + "n"
+RUNS = (ESCAPED_TAB * 500_000, ESCAPED_TAB * 250_000 + "1" * 500_000, (ESCAPED_TAB + "1") * 333_333)
+for header in (pem_header, pgp_header, pgp_header + ESCAPED_NEWLINE + "Comment: x"):
+    for run in RUNS:
+        sys.stdout.write("{\"content\":\"%s\"}\n" % (header + ESCAPED_NEWLINE + run + "!"))' \
+    "$PEMHDR" "$PGPHDR" > "$TX/escaped-tabs-and-digits.jsonl"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --text-root "$TX" --dry-run >/dev/null 2>&1
+check "...and a megabyte of escaped tabs, and of tabs and digits, under a private key's header in a transcript" \
+      "$?:$(read_and_replaced)" "0:scanned=1 replacements=0"
+
 # Blocks are cut at newlines, about 1 MiB apart. 10,485 lines of 100 bytes put
 # the key's first line 76 bytes before the first cut, so its body falls in the
 # next block, where a rule that needs the whole key would match in neither.
@@ -2318,6 +2386,55 @@ check "a PGP private key's header in a text file with words under its blank line
 forget_record
 run_text --apply >/dev/null
 check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=9 replacements=0"
+
+# In a text file, a key quoted in a reply, and a key whose label holds a digit or a hyphen. A quoted
+# key's marker stands where its body did, behind the same marks.
+fresh_text
+quoted() { sed "s/^/$1/"; }
+PGP_KEY_IN_A_MAIL="$(printf 'key follows:\n%s\nVersion: GnuPG v2\n\n%s\n%s\n%s\n%s\ndone' "$PGPHDR" "$PEMB64" "$PEMB64" "$PGPSUM" "$PGPFTR")"
+PGP_KEY_SCRUBBED="$(printf 'key follows:\n%s\nVersion: GnuPG v2\n\n<REDACTED:private-key>\n%s\ndone' "$PGPHDR" "$PGPFTR")"
+quoted "> " <<< "$PGP_KEY_IN_A_MAIL" > "$TX/quoted.eml"
+quoted "> " <<< "$PGP_KEY_SCRUBBED" > "$T/quoted.expected"
+quoted "> " <<< "$PGP_KEY_IN_A_MAIL" | sed 's/^> $/>/' > "$TX/quoted-mark-alone.eml"
+quoted "> " <<< "$PGP_KEY_SCRUBBED" | sed 's/^> $/>/' > "$T/quoted-mark-alone.expected"
+quoted ">> " <<< "$PGP_KEY_IN_A_MAIL" > "$TX/quoted-twice.eml"
+quoted ">> " <<< "$PGP_KEY_SCRUBBED" > "$T/quoted-twice.expected"
+printf '>      1\t%s\n>      2\t\n>      3\t%s\n>      4\t%s\n' "$PGPHDR" "$PEMB64" "$PGPFTR" > "$TX/quoted-numbers-inside.eml"
+printf '>      1\t%s\n>      2\t\n>      3\t<REDACTED:private-key>\n>      4\t%s\n' "$PGPHDR" "$PGPFTR" > "$T/quoted-numbers-inside.expected"
+printf '> %s\n> \n> %s\n> %s\n> and then it stopped\n' "$PGPHDR" "$PEMB64" "$PEMB64" > "$TX/quoted-cut-off.eml"
+printf '> %s\n> \n> <REDACTED:private-key>\n> and then it stopped\n' "$PGPHDR" > "$T/quoted-cut-off.expected"
+printf '> %s\n> %s\n> %s\n> done\n' "$PEMHDR" "$PEMB64" "$PEMFTR" > "$TX/quoted-pem.eml"
+printf '> %s\n> <REDACTED:private-key>\n> %s\n> done\n' "$PEMHDR" "$PEMFTR" > "$T/quoted-pem.expected"
+for key_type in "${KEY_TYPES_WITH_DIGITS[@]}"; do
+    printf -- '-----BEGIN %s %s KEY-----\n%s\n-----END %s %s KEY-----\n' "$key_type" "$PRIVATE_WORD" "$PEMB64" "$key_type" "$PRIVATE_WORD" > "$TX/$key_type.pem"
+    sed "s/^M*$/<REDACTED:private-key>/" "$TX/$key_type.pem" > "$T/$key_type.expected"
+done
+quoted "> " <<< "$(printf '%s\n\nprose under it\na private key is\n%s' "$PGPHDR" "$PEMB64")" > "$TX/quoted-no-key.eml"
+cp "$TX/quoted-no-key.eml" "$T/quoted-no-key.expected"
+quoted "# " <<< "$PGP_KEY_IN_A_MAIL" > "$TX/commented.sh"
+cp "$TX/commented.sh" "$T/commented.expected"
+run_text --apply >/dev/null
+check "a PGP private key quoted in a text file loses its body, and keeps its marks" \
+      "$(same_or_differs "$TX/quoted.eml" "$T/quoted.expected")" "same"
+check "...and with its blank line the mark alone" \
+      "$(same_or_differs "$TX/quoted-mark-alone.eml" "$T/quoted-mark-alone.expected")" "same"
+check "...and quoted twice" "$(same_or_differs "$TX/quoted-twice.eml" "$T/quoted-twice.expected")" "same"
+check "...and with line numbers inside the quote" \
+      "$(same_or_differs "$TX/quoted-numbers-inside.eml" "$T/quoted-numbers-inside.expected")" "same"
+check "...and cut off before its END line, with quoted prose after it, which stays" \
+      "$(same_or_differs "$TX/quoted-cut-off.eml" "$T/quoted-cut-off.expected")" "same"
+check "...and a quoted PEM key too" "$(same_or_differs "$TX/quoted-pem.eml" "$T/quoted-pem.expected")" "same"
+for key_type in "${KEY_TYPES_WITH_DIGITS[@]}"; do
+    check "a private key in a text file whose label is '$key_type' loses its body" \
+          "$(same_or_differs "$TX/$key_type.pem" "$T/$key_type.expected")" "same"
+done
+check "a quoted header with quoted prose under it, in a text file, is left as it is" \
+      "$(same_or_differs "$TX/quoted-no-key.eml" "$T/quoted-no-key.expected")" "same"
+check "a private key whose every line opens with '# ' stays whole, as documented" \
+      "$(same_or_differs "$TX/commented.sh" "$T/commented.expected")" "same"
+forget_record
+run_text --apply >/dev/null
+check "...and the next full read of them all changes nothing" "$(read_and_replaced)" "scanned=11 replacements=0"
 
 # The spellings above a PGP key's body that the transcript rows read, in a text file: one file each.
 fresh_text
