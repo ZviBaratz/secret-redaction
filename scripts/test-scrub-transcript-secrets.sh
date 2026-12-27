@@ -17,7 +17,7 @@
 #
 # WHAT EACH GROUP IS FOR
 # ----------------------
-#   catches      all fifteen shapes and the name rules, and the one row that is
+#   catches      all twenty-one shapes and the name rules, and the one row that is
 #                the entire premise of the tool: a name-rule credential inside a
 #                JSON string, which the filter cannot see. That row asserts
 #                BOTH halves, so the premise cannot rot silently. Shape rows are
@@ -106,8 +106,8 @@ unset SCRUB_TRANSCRIPT_ROOTS SCRUB_TEXT_ROOTS SCRUB_CONFIG_DIRS_FILE SCRUB_SETTL
 # EXPECTED_RULES is read by the `one table` group, which runs long before it.
 # `grep -c ✗` counts row NAMES, not outcomes; only the total at the end catches
 # a check that silently stopped running.
-EXPECTED_ROWS=445
-EXPECTED_RULES=16
+EXPECTED_ROWS=467
+EXPECTED_RULES=22
 
 T="$(mktemp -d)" || fatal "cannot create a temp dir"
 trap 'rm -rf "$T"' EXIT
@@ -149,6 +149,15 @@ PGPHDR="-----BEGIN PGP $PRIVATE_WORD KEY BLOCK-----"
 PGPFTR="-----END PGP $PRIVATE_WORD KEY BLOCK-----"
 PGPSUM="=AbCd"
 URLPW="$(printf 'p%.0s' {1..20})"
+# The six shapes of issue 1. The OpenAI key holds `_` and `-`, which are in its
+# alphabet; the Basic value is the base64 of a user and a password.
+STRIPE="sk_live_$(printf 'S%.0s' {1..24})"
+OPENAI_PROJECT="sk-proj-$(printf 'P%.0s' {1..20})_-$(printf 'Q%.0s' {1..20})"
+OPENAI_SERVICE="sk-svcacct-$(printf 'V%.0s' {1..40})"
+GOOGLE_KEY="AIza$(printf 'G%.0s' {1..30})_-$(printf 'g%.0s' {1..3})"
+NPM_TOKEN="npm_$(printf 'N%.0s' {1..36})"
+JWT="eyJ$(printf 'h%.0s' {1..20}).eyJ$(printf 'p%.0s' {1..30}).$(printf 's%.0s' {1..40})_-x"
+BASIC_VALUE="$(printf 'user:%s' "$SHAPELESS" | base64 | tr -d '\n')"
 
 # --- helpers ---------------------------------------------------------------
 # A transcript line. The body is embedded in a JSON string, so a `\n` written
@@ -199,11 +208,11 @@ json_ok() {
 print("ok")' "$1" 2>/dev/null || echo "NOT JSON"
 }
 
-echo "=== catches: all fifteen shapes, the same set the filter carries ==="
+echo "=== catches: all twenty-one shapes, the same set the filter carries ==="
 
 # One entry per shape rule: label|payload|the value that must disappear.
 # KEYED rules (aws-secret, saml-request, vpn-auth-challenge, bearer,
-# private-key, url-password) keep their key and replace only the value, so the
+# basic-auth, private-key, url-password) keep their key and replace only the value, so the
 # needle is the value alone -- a rule that redacted the key instead would still
 # print its marker, and only this column would notice.
 #
@@ -228,6 +237,15 @@ SHAPE_FIXTURES=(
     "private-key|key follows:\\n$PEMHDR\\n$PEMB64\\n$PEMFTR\\ndone|$PEMB64"
     "url-password|clone https://svc:$URLPW@git.example.com/r.git|$URLPW"
     "url-password|DATABASE_URL=postgres://app:$URLPW@db.internal/app|$URLPW"
+    "stripe-key|a key $STRIPE here|$STRIPE"
+    "openai-key|a key $OPENAI_PROJECT here|$OPENAI_PROJECT"
+    "openai-key|export KEY=\\\"$OPENAI_SERVICE\\\"|$OPENAI_SERVICE"
+    "google-api-key|GET /maps/api?key=$GOOGLE_KEY&lang=en|$GOOGLE_KEY"
+    "npm-token|.npmrc:\\n//registry.npmjs.org/:_authToken=$NPM_TOKEN\\n|$NPM_TOKEN"
+    "jwt|id token:\\n$JWT\\nend|$JWT"
+    "jwt|curl -H 'Authorization: Bearer $JWT' https://x|$JWT"
+    "basic-auth|curl -H 'Authorization: Basic $BASIC_VALUE' https://x|$BASIC_VALUE"
+    "basic-auth|* Connected\\n> authorization: Basic $BASIC_VALUE\\r\\n|$BASIC_VALUE"
 )
 
 for fx in "${SHAPE_FIXTURES[@]}"; do
@@ -242,7 +260,7 @@ for fx in "${SHAPE_FIXTURES[@]}"; do
           "$(grep -cF -- "$needle" "$ROOT/proj/s.jsonl")" "0"
 done
 
-# All fifteen in one file, which is the only place their INTERACTION is tested:
+# All twenty-one in one file, which is the only place their INTERACTION is tested:
 # the rules run in sequence over the whole byte blob, so one rule's replacement
 # is the next rule's input. This is also where idempotence is proved for the
 # shapes that keep a key: every one of their value classes excludes `<` for
@@ -836,6 +854,32 @@ run --apply >/dev/null
 check "...and a short value is not a credential whatever the name suggests" \
       "$(cmp -s "$ROOT/proj/s.jsonl" "$T/shortval.jsonl" && echo same || echo changed)" "same"
 
+# The six shapes of issue 1, each next to what looks like it and is not a
+# credential: a prefix with a short or an identifier's tail, a run longer than
+# a key, a JWT with no signature or a file's extension for one, and the words of
+# a Basic header in prose. What the scrub rewrites cannot be put back.
+LONGER_THAN_A_GOOGLE_KEY="AIza$(printf 'G%.0s' {1..40})"
+LONGER_THAN_AN_NPM_TOKEN="npm_$(printf 'N%.0s' {1..40})"
+JWT_UNSIGNED="eyJ$(printf 'h%.0s' {1..20}).eyJ$(printf 'p%.0s' {1..30})."
+OTHER_STRIPE_PREFIXES="rk_test_$(printf 'R%.0s' {1..24}) pk_live_$(printf 'K%.0s' {1..24})"
+fresh
+{
+  line 'stripe prefixes: sk_test_ and sk_live_short and rk_live_mode_is_enabled_here'
+  line "stripe prefixes no rule reads: $OTHER_STRIPE_PREFIXES"
+  line 'openai prefixes: sk-proj-short and sk-svcacct-your-key-goes-here'
+  line "google: AIzaShortOne and $LONGER_THAN_A_GOOGLE_KEY"
+  line "npm: npm_config_registry=https://r.example npm_package_version=1.2.3 $LONGER_THAN_AN_NPM_TOKEN"
+  line "jwt: eyJ is how JSON opens in base64\\n$JWT_UNSIGNED and ${JWT_UNSIGNED}json and glued_$JWT"
+  line 'basic: Authorization: Basic auth\nAuthorization: Basic Authentication'
+  line 'basic: Authorization: Basic <base64> and Authorization: Basic username:password'
+  line 'basic: Authorization: Basic passwordpassword'
+} > "$ROOT/proj/s.jsonl"
+cp "$ROOT/proj/s.jsonl" "$T/near-misses.jsonl"
+run --apply >/dev/null
+check "the near misses of the six newer shapes are all left alone" \
+      "$(same_or_differs "$ROOT/proj/s.jsonl" "$T/near-misses.jsonl")" "same"
+check "...and none of them is counted" "$(read_and_replaced)" "scanned=1 replacements=0"
+
 # A bare PEM header in prose has no body, and the `+` in the private-key rule
 # is what stops it matching. With `*` it would match, append a marker, and
 # append another on every run after that.
@@ -1326,6 +1370,27 @@ LONG_RUN_TIMEOUT_SECONDS=30
 timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
     "$SCRUB" --dry-run >/dev/null 2>&1
 check "a long run of capitals with no name in it is read in seconds, not minutes" "$?" "0"
+
+# A JWT's first part runs up to its dot, and `eyJ` is base64url itself. Tried
+# at every `eyJ` in a run of them, each try read on to the run's end before
+# failing for want of the dot: the square of the run. A part is read only from
+# the start of its run, so the run is read once. Three records: `eyJ`
+# repeated, parts joined by dots whose signature is too short, and Basic
+# headers one after another, each with a value no rule takes.
+fresh
+"$PY" - "$ROOT/proj/s.jsonl" <<'PY' || fatal "could not write the runs of a JWT's parts"
+import json, sys
+REPEATS = 300_000
+texts = ("eyJ" * REPEATS, "eyJabcdefgh." * (REPEATS // 4), "Authorization: Basic " * (REPEATS // 6))
+with open(sys.argv[1], "w") as transcript:
+    for text in texts:
+        transcript.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+PY
+cp "$ROOT/proj/s.jsonl" "$T/runs-of-jwt-parts.jsonl"
+timeout "$LONG_RUN_TIMEOUT_SECONDS" env SCRUB_TRANSCRIPT_ROOTS="$ROOT" SCRUB_TRANSCRIPT_STATE="$STATE" \
+    "$SCRUB" --apply >/dev/null 2>&1
+check "a megabyte of eyJ, of a JWT's parts, and of Basic headers is read in seconds, and left as it was" \
+      "$?:$(same_or_differs "$ROOT/proj/s.jsonl" "$T/runs-of-jwt-parts.jsonl")" "0:same"
 
 echo
 echo "=== the search: a costly rule is tried only where it could match ==="
@@ -1843,6 +1908,26 @@ run_text --apply >/dev/null
 check "a credential in a plain text file under a text root is replaced" \
       "$(grep -c 'REDACTED:by-name' "$TX/env.sh")" "1"
 check "...and every other byte of it is kept" "$(same_or_differs "$TX/env.sh" "$T/env.expected")" "same"
+
+# The six shapes of issue 1 in a plain text file, where the quotes and the
+# line ends are real ones: a JWT at a line's start, a Basic header as curl -v
+# prints it, and each of the others bare.
+fresh_text
+{
+  printf '%s\n' "$JWT"
+  printf '> Authorization: Basic %s\r\n' "$BASIC_VALUE"
+  printf 'keys: %s %s "%s"\n' "$STRIPE" "$OPENAI_PROJECT" "$OPENAI_SERVICE"
+  printf "key='%s' token=%s\n" "$GOOGLE_KEY" "$NPM_TOKEN"
+} > "$TX/notes.txt"
+{
+  printf '<REDACTED:jwt>\n'
+  printf '> Authorization: Basic <REDACTED:basic-auth>\r\n'
+  printf 'keys: <REDACTED:stripe-key> <REDACTED:openai-key> "<REDACTED:openai-key>"\n'
+  printf "key='<REDACTED:google-api-key>' token=<REDACTED:npm-token>\n"
+} > "$T/notes.expected"
+run_text --apply >/dev/null
+check "the six newer shapes are replaced in a plain text file, and every other byte of it is kept" \
+      "$(same_or_differs "$TX/notes.txt" "$T/notes.expected")" "same"
 
 # In a text file the quotes are real ones, and kept, so the file still parses
 # as the shell or .env file it was. The JSON form, `NAME=\"…\"`, is in text

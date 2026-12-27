@@ -7,7 +7,7 @@ file, what each tool is known to miss, and how to run and check all of it. The
 ## The rule table
 
 Both tools read `src/secret_redaction/rules.py`, so the filter and the scrub carry
-the same 16 rule labels: 15 shapes and `by-name`. `redact-secrets --rules` and
+the same 22 rule labels: 21 shapes and `by-name`. `redact-secrets --rules` and
 `scrub-transcript-secrets --rules` print them, and a row in each state table holds the two
 lists equal.
 
@@ -31,14 +31,36 @@ held a credential is still a JSON string. A second pass over redacted text chang
 | `gitlab-pat` | `glpat-` and 20 or more | |
 | `notion-token` | `ntn_` and 40 or more | |
 | `linear-key` | `lin_api_` and 30 or more | |
+| `stripe-key` | `sk_live_`, `sk_test_`, `rk_live_` and 16 or more letters and digits | |
+| `openai-key` | `sk-proj-`, `sk-svcacct-` and 32 or more letters, digits, `_` and `-` | |
+| `google-api-key` | `AIza` and 35 letters, digits, `_` and `-`, then none of those, nor `+`, `/` or `=` | |
+| `npm-token` | `npm_` and 36 letters and digits, then no letter, digit, `_`, `-`, `+`, `/` or `=` | |
+| `jwt` | three parts of base64url joined by dots, the first two opening `eyJ` and the third of 16 or more | |
 | `saml-request` | the value of `SAMLRequest=`, 20 or more characters | the key |
 | `vpn-auth-challenge` | what follows `CRV1:`, the AWS Client VPN re-authentication challenge | `CRV1:` |
 | `bearer` | 20 or more characters after `Bearer` | `Bearer` |
+| `basic-auth` | the base64 after `Authorization: Basic`, 12 or more characters in groups of four, not counting a last group padded with `=` | `Authorization: Basic` |
 | `private-key` | the body of a PEM private key or an armored PGP one | the BEGIN and END lines |
 | `url-password` | the password in `scheme://user:password@host`, for any scheme | everything else |
 
 - **A length floor keeps prose out.** `ntn_short`, a bare `SAMLRequest=` and "the bearer of bad
-  news" are left as they are.
+  news" are left as they are, and so are `sk_test_`, `sk-proj-short` and a header and a payload
+  with no signature after them, or a file's extension (`.json`).
+- **A key of a fixed length stands alone.** `AIza` and `npm_` must be followed by no character
+  their keys or base64 hold, so a longer identifier, or `AIza` inside a run of base64 such as an
+  image in a transcript, is not cut. `npm_config_registry` stops at its `_`.
+- **A Basic value must look like what a client sends**: whole groups of four base64 characters,
+  the last of which may end in `=` padding, at least 12 of them not counting a group so padded,
+  a capital, a digit, `+` or `/` among them, and no `:` after them. "Authorization: Basic auth",
+  `Basic Authentication`, `Basic <base64>` and `Basic username:password` stay. The header may be
+  in lower case, as HTTP/2 prints it, or be `Proxy-Authorization`. A header name in quotes, as a
+  map of headers in JSON or Python holds it (`"Authorization": "Basic …"`), and a name or a
+  scheme in capitals (`AUTHORIZATION:`, `BASIC`) are not read: their value passes both tools.
+- **A JWT after `Bearer` is labelled `jwt`.** The rule runs before `bearer`, and `Bearer` stays.
+- **A JWT is read only from the start of its run.** `eyJ` is base64url itself, so a run of it
+  tried at every `eyJ` would cost the square of its length. An `eyJ` right after a letter, a
+  digit, `_` or `-` opens no JWT, unless that character ends an escape (`\n`, `\t`, `\r`), as
+  at a line's start in a transcript.
 - **An AWS secret key has no shape of its own.** It is found after its name, not bare.
 - **A private key is known by its label**, `PRIVATE KEY` or PGP's `PRIVATE KEY BLOCK`, with the
   key's type in front or nothing: capitals, digits and spaces, and up to eight single hyphens
@@ -52,6 +74,23 @@ held a credential is still a JSON string. A second pass over redacted text chang
   the identity provider, the service provider and the local endpoint, which is what a phishing
   payload is built from. The VPN challenge carries a session identifier. Both appear bare in a
   log line or a URL, where no name rule reaches.
+
+What both tools pass of the shapes, because the floor or the end that keeps prose out keeps
+these out too. Rows in each state table pin each of them, and the last two sentences name what
+no shape reads:
+
+- **A JWT with a signature under 16 characters**, an unsigned one (`alg: none`) among them, and
+  one glued to a letter, a digit, `_` or `-` in front of its `eyJ`, as one is after a
+  percent-escape in a URL (`Bearer%20eyJ…`, `token%3DeyJ…`).
+- **An HTTP Basic value under 12 characters, not counting a last group padded with `=`**: a user
+  and a password of seven bytes or fewer together; one with no capital, digit, `+` or `/` in it;
+  and one whose length is not a whole number of groups of four, which no client sends. A user
+  and a password given to `curl -u` have no shape at all.
+- **A Google API key or an npm token with a letter, a digit, `_`, `-`, `+`, `/` or `=` right
+  after it**, as when it is glued to the next word, or followed by `/` in a URL's path.
+- **A Stripe key under another prefix**: `rk_test_`, and the publishable `pk_live_`, which is
+  not a secret. An OpenAI key under another prefix than `sk-proj-` and `sk-svcacct-`, such as an
+  older `sk-` key, is known only by its name (`OPENAI_API_KEY=`).
 
 ### Names
 
@@ -165,7 +204,8 @@ Pinned by rows in its state table where a row can pin it:
   `MessageID:`, `Hash:` and `Charset:`, spelled so (`Key-ID:`, or `version:` in lower case), or
   with a second blank line above its body: the whole key passes;
 - a key under PGP 2's header, which says `SECRET KEY BLOCK` where later ones say
-  `PRIVATE KEY BLOCK`.
+  `PRIVATE KEY BLOCK`;
+- the shapes' near misses, the same in both tools (see the rule table).
 
 It also errs the other way, on purpose:
 
@@ -399,6 +439,7 @@ The scrub runs unattended and is the last measure, so this list matters more tha
 - **A transcript whose last line was cut short**, when it also holds a credential. Its lines do
   not all parse, so it is refused on every run until the line is completed or removed.
 - **A file under a symlink**, and a file in a config dir the list does not name.
+- **The shapes' near misses**, the same in both tools (see the rule table).
 
 Four consequences of a rewrite, to know before arming it:
 
@@ -466,6 +507,13 @@ could be (`://`, a credential word, `PAT`), at the one place such a match would 
 rule's own pattern. What is replaced is the same. A text file under `file-history/` or `jobs/`
 keeps the plain search for its name rules, whose match there can start in front of the name: at
 a line's indentation or its `export`.
+
+A new shape starts with a fixed string too. `basic-auth` opens at `uthorization:` and reads the
+`A` or `a` in front of it with a look behind, and `stripe-key` is two patterns, one for `sk_live_`
+and `sk_test_` and one for `rk_live_`: a pattern that opens with a class of two letters, or with
+two strings to choose from, makes the engine stop at every byte that could open it. Over 4 MiB
+of text or of base64, `[Aa]` cost six to eight times as much as the fixed string, and the two
+strings three to five times as much as the two patterns.
 
 `scripts/compare-searches.py` holds the two searches against each other. It scrubs every block
 of the files it is given both ways, in memory, and says whether they gave the same bytes and
@@ -543,6 +591,8 @@ to seconds:
 - an indented private key cut off before its END line in the scrub, and a megabyte of blanks, or
   of `>` marks, under a key's header in both tools;
 - a megabyte of `-----BEGIN ` with no label's end, in both tools;
+- a megabyte of `eyJ`, of a JWT's parts with too short a signature, and of Basic headers with no
+  value, in both tools;
 - a megabyte of assignments inside escaped quotes, on a line that never closes one, in the
   filter.
 
@@ -588,8 +638,8 @@ measures over your own history, and says whether the two searches agree on it.
 The tests are state tables: shell scripts of one-line checks, each named for the behaviour it
 pins, run against the commands as a user runs them. Each asserts its own row total.
 
-- `scripts/test-redact-secrets.sh` (219 checks): the filter.
-- `scripts/test-scrub-transcript-secrets.sh` (445 checks): the scrub.
+- `scripts/test-redact-secrets.sh` (237 checks): the filter.
+- `scripts/test-scrub-transcript-secrets.sh` (467 checks): the scrub.
 - `scripts/test-install.sh` (48 checks): `install.sh`.
 
 Every fixture shaped like a real credential is assembled at run time, so that the repository's

@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- **Six token shapes passed both tools when printed bare, with no name in front** (#1). Each is
+  now a shape in the one rule table, so the filter and the scrub carry it, and both print 22
+  labels with `--rules`, from 16:
+  - `stripe-key`: `sk_live_`, `sk_test_` or `rk_live_` and 16 or more letters and digits;
+  - `openai-key`: `sk-proj-` or `sk-svcacct-` and 32 or more letters, digits, `_` and `-`;
+  - `google-api-key`: `AIza` and 35 letters, digits, `_` and `-`;
+  - `npm-token`: `npm_` and 36 letters and digits;
+  - `jwt`: three parts of base64url joined by dots, the first two opening `eyJ`, the third of 16
+    or more. It runs before `bearer`, so a JWT after `Bearer` is labelled `jwt`;
+  - `basic-auth`: the base64 after `Authorization: Basic`, in lower case too and after `Proxy-`,
+    with the header's words kept.
+
+  A floor or an end keeps prose and identifiers out. A Google key and an npm token must be
+  followed by none of their characters or base64's, so a longer identifier or a run of base64 is
+  not cut. A Basic value must be whole groups of four, at least 12 characters not counting a last
+  group padded with `=`, with a capital, a digit, `+` or `/` in it and no `:` after it, so "Basic
+  auth", `Basic Authentication` and `Basic username:password` stay. A JWT is read only from the
+  start of its run, or after an escaped line end: tried at every `eyJ`, a megabyte of `eyJ` took
+  the filter more than twenty seconds, and it now takes a tenth of one. Each new pattern starts
+  with a fixed string, as the search needs: `stripe-key` is two patterns under one label, and
+  `basic-auth` opens at `uthorization:` with a look behind for the letter in front. The guide
+  lists what each shape still passes: an unsigned JWT, a short Basic value or one after a header
+  name in quotes or in capitals, a key glued to the next word, and the Stripe and OpenAI prefixes
+  not read. With rows for each shape and its near misses, in a transcript and in a plain text
+  file, and for the cost, the filter's table is at 237 checks, from 219, and the scrub's at 467,
+  from 445.
+
 ### Fixed
 
 - **A private key whose label holds a digit or a hyphen passed both tools whole**:
